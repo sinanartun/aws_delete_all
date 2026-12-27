@@ -24,10 +24,18 @@ AWS CloudShell is a browser-based shell that you can use to manage your AWS reso
 ```bash
 pip install aws-delete-all
 ```
-2- Run
+2- See what would be deleted. This changes nothing.
+```bash
+aws-delete-all --dry-run
+```
+3- Delete. The account ID has to be typed first.
 ```bash
 aws-delete-all
 ```
+
+CloudShell closes after 20-30 minutes without keyboard or mouse input, even while the script is running.
+Press a key now and then. If it closes, run the script again and it carries on with what is left.
+For large accounts, run it from your own computer or an EC2 instance.
 
 ## AWS CLI Setup
 Before you can use `boto3`, you need to set up authentication credentials for your AWS account using the AWS CLI. 
@@ -59,128 +67,70 @@ pip install boto3 loguru
 To use this script, simply run it.
 
 ```bash
+python main.py --dry-run
 python main.py
 ```
 
+| Option | What it does |
+| --- | --- |
+| `--dry-run` | Show what would be deleted, change nothing |
+| `--yes` | Do not ask for confirmation (needed when there is no terminal) |
+| `--profile NAME` | Use this AWS CLI profile |
+| `--region REGION` | Only this region (repeatable) |
+| `--exclude-region REGION` | Leave this region alone (repeatable) |
+| `--include-global` | With the two options above, still delete S3, CloudFront and Route 53 of the whole account |
+| `--skip STEP` | Skip a step (repeatable) |
+| `--list-steps` | Print the step names |
+| `--keep-default-vpc` | Keep the default VPC of each region |
+
+With `--region` or `--exclude-region`, S3, CloudFront and Route 53 are left alone unless `--include-global` is given.
+
+The exit code is 0 when everything went well, 1 when something could not be deleted or the run was cancelled, and 2 when the script could not start.
 
 
 
-WARNING: Be very cautious when using this script as it deletes resources.
+
+WARNING: Be very cautious when using this script as it deletes resources. It also turns off deletion protection
+(EC2, RDS, DynamoDB, Cognito, load balancers, EKS, CloudFormation) and deletes the default VPCs.
 
 
 Resources Deleted
-This script deletes the following AWS resources in every AWS region:
+This script deletes the following AWS resources in every AWS region (see `--list-steps` for the exact steps):
 
+- **Amazon EC2**: instances, Auto Scaling groups, unattached EBS volumes, AMIs and their snapshots, launch templates, key pairs, Elastic IPs
+- **Amazon VPC**: VPCs, subnets, route tables, NAT and internet gateways, endpoints and endpoint services, peering connections, network interfaces, security groups
+- **Elastic Load Balancing**: load balancers (all types), target groups
+- **Amazon ECS, ECR and EKS**: clusters, services, tasks, task definitions, node groups, Fargate profiles, repositories
+- **AWS Lambda**: functions, all layer versions
+- **Amazon RDS and Aurora**: instances, clusters, proxies, cluster snapshots, retained automated backups, subnet, option and parameter groups
+- **Amazon Redshift**: clusters, subnet groups, serverless workgroups and namespaces
+- **Amazon ElastiCache**: clusters, replication groups, serverless caches
+- **Amazon DynamoDB**: tables, backups
+- **Amazon EFS**: file systems
+- **Amazon Kinesis**: data streams, Firehose streams
+- **Amazon EMR, Glue, Athena, QuickSight**: clusters, jobs, workflows, crawlers, saved queries, dashboards, analyses, datasets
+- **Amazon SageMaker**: notebook instances
+- **Amazon SQS** ([furkanbilgin](https://github.com/furkanbilgin)), **SNS**, **EventBridge**, **Step Functions**
+- **Amazon API Gateway**, **Amazon Cognito**, **AWS Cloud Map**, **AWS Secrets Manager**
+- **AWS CloudFormation**, **Elastic Beanstalk**, **CodeBuild**, **CodeCommit**, **CodeDeploy**, **CodePipeline**
+- **Amazon CloudWatch**: alarms, dashboards, log groups
+- **AWS Config**: recorders, delivery channels
 
+Once per account:
 
+- **Amazon S3**: buckets with all object versions
+- **Amazon CloudFront**: distributions
+- **Amazon Route 53**: hosted zones
 
+Not deleted: IAM roles (disabled), EBS snapshots that do not belong to an AMI, and manual snapshots of RDS instances.
 
-### **Amazon EC2**:
-- delete_instances
-- delete_key_pairs
-- delete_amis
-- delete_launch_templates
-- delete_efs_file_systems
-- delete_efs
-- delete_elastic_ip
+## Tests
+The tests use [moto](https://github.com/getmoto/moto), a local AWS simulator, and never talk to AWS.
 
-### **Amazon VPC**:
-
-- delete_peering_connection
-- delete_load_balancer_listener
-- delete_load_balancer
-- delete_target_groups
-- delete_route_tables
-- delete_network_interface
-- delete_sg
-- delete_sgr
-- delete_vpc
-- delete_subnets
-- delete_endpoint
-- delete_internet_gateway
-
-### **Amazon Redshift**:
-
-- delete_redshift_serverless_namespace
-- delete_all_redshift_clusters
-- delete_redshift_subnet_groups
-
-
-### **Amazon RDS**:
-
-- delete_db_instance_automated_backups
-- delete_db_cluster_snapshots
-- delete_all_rds_automated_backups
-- delete_rds_option_groups
-- delete_db_cluster_parameter_groups
-- delete_rds_parameter_groups
-- delete_rds_subnet_groups
-- delete_rds
-- delete_db_instances
-
-### **AWS Lambda**:
-
-- delete_lambda_layers
-- delete_lambda_functions
-
-### **Amazon ECS**:
-
-- delete_ecs_tasks
-- delete_ecs_cluster
-- delete_ecs_clusters
-
-### **Amazon ECR**:
-
-- delete_ecr
-
-### **Amazon S3**:
-
-- delete_s3_buckets
-- Amazon DynamoDB:
-
-### **Amazon DynamoDB**
-
-- delete_dynamodb_tables
-- delete_dynamodb_backup
-
-### **Amazon Kinesis**:
-
-- delete_all_kinesis_data_streams
-- delete_firehose_delivery_streams
-- delete_all_firehose_streams
-
-
-### **Amazon SageMaker**:
-
-- delete_all_notebook_instances
-
-
-### **Amazon SQS**:
-
-- delete_all_sqs ([furkanbilgin](https://github.com/furkanbilgin))
-
-### **Amazon IAM**:
-
-- delete_all_roles(disabled)
-
-### **AWS Cloud Map** 
-- delete_namespaces
-
-### **AWS SNS** 
-- delete_sns_topics
-
-### **AWS Cognito** 
-- delete_cognito_user_pools
-- delete_cognito_identity_pools
-
-### **AWS Athena** 
-- delete_athena_saved_queries
-
-### **AWS API Gateway** 
-- delete_api_gateways
-
-### **AWS Config** 
-- delete_config_recorders_and_delivery_channels
+```bash
+pip install . "moto[all]" pytest
+python -m pytest
+```
 
 License
 This project is licensed under the MIT License. See the LICENSE file for details.

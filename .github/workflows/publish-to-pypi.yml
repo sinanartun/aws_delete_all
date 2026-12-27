@@ -2,7 +2,7 @@ name: Publish to PyPI
 
 # How this works
 # ---------------
-# Pushes to main automatically bump the version in setup.py, tag the commit,
+# Pushes to main run the tests, then automatically bump the version in setup.py, tag the commit,
 # build the package, publish to PyPI via OIDC trusted publishing, and create
 # a GitHub Release.
 #
@@ -34,8 +34,36 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test on Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !contains(github.event.head_commit.message, '[skip release]') &&
+        !startsWith(github.event.head_commit.message, 'chore: bump version')
+      )
+    strategy:
+      matrix:
+        # 3.13 is what AWS CloudShell uses.
+        python: ['3.9', '3.13']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Run tests
+        run: |
+          python -m pip install . "moto[all]" pytest
+          python -m pytest -q
+
   release:
     name: Bump, build, publish
+    needs: test
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'workflow_dispatch' ||
@@ -59,11 +87,16 @@ jobs:
 
       - name: Determine bump type
         id: bumptype
+        # Passed as variables, never pasted into the script: a commit message
+        # is free text and could otherwise run commands with publish rights.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          MSG: ${{ github.event.head_commit.message }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            BUMP="${{ inputs.bump }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BUMP="$INPUT_BUMP"
           else
-            MSG="${{ github.event.head_commit.message }}"
             if echo "$MSG" | grep -qiE '\[major\]'; then
               BUMP=major
             elif echo "$MSG" | grep -qiE '\[minor\]'; then

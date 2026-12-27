@@ -1,0 +1,413 @@
+"""Runs the tool against moto, a local AWS simulator. Never talks to AWS."""
+import boto3
+import pytest
+from botocore.exceptions import ClientError
+from moto import mock_aws
+
+import main
+from main import AwsDeleteAll
+
+REGION = 'us-east-1'
+ACCOUNT = '123456789012'
+
+
+@pytest.fixture(autouse=True)
+def aws(monkeypatch, tmp_path):
+    for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'):
+        monkeypatch.setenv(name, 'testing')
+    monkeypatch.setenv('AWS_DEFAULT_REGION', REGION)
+    monkeypatch.setenv('AWS_CONFIG_FILE', str(tmp_path / 'config'))
+    monkeypatch.setenv('AWS_SHARED_CREDENTIALS_FILE', str(tmp_path / 'credentials'))
+    monkeypatch.delenv('AWS_PROFILE', raising=False)
+    monkeypatch.delenv('AWS_REGION', raising=False)
+    monkeypatch.setattr(main.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(AwsDeleteAll, 'check_boto3_version', lambda self: None)
+    with mock_aws():
+        yield
+
+
+def client(service):
+    return boto3.client(service, region_name=REGION)
+
+
+def record_calls(monkeypatch, tool, fake=None):
+    """Record every API call of the tool as (operation, params). fake(name, params) may raise."""
+    calls = []
+    original = tool._client
+
+    def patched(*args, **kwargs):
+        c = original(*args, **kwargs)
+
+        def params_hook(params, model, **kw):
+            calls.append((model.name, dict(params)))
+            if fake:
+                fake(model.name, params)
+
+        c.meta.events.register('provide-client-params', params_hook)
+        return c
+
+    monkeypatch.setattr(tool, '_client', patched)
+    return calls
+
+
+def make_vpc():
+    ec2 = client('ec2')
+    vpc = ec2.create_vpc(CidrBlock='10.0.0.0/16')['Vpc']['VpcId']
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.0.1.0/24')['Subnet']['SubnetId']
+    return ec2, vpc, subnet
+
+
+def bucket_names():
+    return [b['Name'] for b in client('s3').list_buckets()['Buckets']]
+
+
+# --- safety ---------------------------------------------------------------
+
+@pytest.mark.parametrize('answer, deleted', [('', False), ('yes', False), ('999999999999', False), (ACCOUNT, True)])
+def test_needs_the_account_id_to_be_typed(monkeypatch, answer, deleted):
+    client('s3').create_bucket(Bucket='data')
+    monkeypatch.setattr('builtins.input', lambda prompt: answer)
+    AwsDeleteAll(regions=[REGION], include_global=True).run()
+    assert bucket_names() == ([] if deleted else ['data'])
+
+
+def test_no_terminal_means_no_deletion(monkeypatch):
+    client('s3').create_bucket(Bucket='data')
+
+    def no_terminal(prompt):
+        raise EOFError
+
+    monkeypatch.setattr('builtins.input', no_terminal)
+    assert main.main([]) == 1
+    assert bucket_names() == ['data']
+
+
+def test_dry_run_changes_nothing():
+    client('s3').create_bucket(Bucket='data')
+    client('s3').put_object(Bucket='data', Key='k', Body=b'x')
+    client('sqs').create_queue(QueueName='q')
+    client('ecs').create_cluster(clusterName='c')
+    ec2, vpc, subnet = make_vpc()
+    ec2.create_nat_gateway(SubnetId=subnet, AllocationId=ec2.allocate_address(Domain='vpc')['AllocationId'])
+    instance = ec2.run_instances(ImageId='ami-12c6146b', MinCount=1, MaxCount=1)['Instances'][0]['InstanceId']
+
+    AwsDeleteAll(dry_run=True, regions=[REGION], include_global=True).run()
+
+    assert client('s3').get_object(Bucket='data', Key='k')
+    assert len(client('sqs').list_queues()['QueueUrls']) == 1
+    assert len(client('ecs').list_clusters()['clusterArns']) == 1
+    assert vpc in [v['VpcId'] for v in ec2.describe_vpcs()['Vpcs']]
+    assert ec2.describe_nat_gateways()['NatGateways'][0]['State'] == 'available'
+    state = ec2.describe_instances(InstanceIds=[instance])['Reservations'][0]['Instances'][0]['State']['Name']
+    assert state == 'running'
+
+
+def test_region_limits():
+    client('s3').create_bucket(Bucket='data')
+    client('sqs').create_queue(QueueName='here')
+    boto3.client('sqs', region_name='eu-west-1').create_queue(QueueName='there')
+    AwsDeleteAll(regions=[REGION]).run(assume_yes=True)
+    assert bucket_names() == ['data']
+    assert not client('sqs').list_queues().get('QueueUrls')
+    assert boto3.client('sqs', region_name='eu-west-1').list_queues()['QueueUrls']
+
+
+def test_unknown_region_and_step_are_refused():
+    assert main.main(['--region', 'us-esat-1', '--yes']) == 2
+    with pytest.raises(SystemExit):
+        main.main(['--skip', 'delete_s3', '--yes'])
+
+
+def test_skip():
+    client('sqs').create_queue(QueueName='q')
+    client('sns').create_topic(Name='t')
+    AwsDeleteAll(regions=[REGION], skip=['delete_all_sqs']).run(assume_yes=True)
+    assert client('sqs').list_queues()['QueueUrls']
+    assert not client('sns').list_topics()['Topics']
+
+
+@pytest.mark.parametrize('keep', [True, False])
+def test_default_vpc(keep):
+    _, vpc, _ = make_vpc()
+    AwsDeleteAll(regions=[REGION], keep_default_vpc=keep).run(assume_yes=True)
+    left = client('ec2').describe_vpcs()['Vpcs']
+    assert [v['IsDefault'] for v in left] == ([True] if keep else [])
+    assert bool(client('ec2').describe_subnets()['Subnets']) == keep
+
+
+# --- one failure must not stop the rest -----------------------------------
+
+def test_failed_step_does_not_stop_the_region(monkeypatch):
+    client('sqs').create_queue(QueueName='q')
+
+    def boom(self, region_name):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(AwsDeleteAll, 'delete_instances', boom)
+    tool = AwsDeleteAll(regions=[REGION])
+    assert tool.run(assume_yes=True) is False
+    assert any('boom' in error for error in tool.errors)
+    assert not client('sqs').list_queues().get('QueueUrls')
+
+
+def test_failed_item_does_not_stop_the_others(monkeypatch):
+    for name in ('a', 'b', 'c'):
+        client('logs').create_log_group(logGroupName=name)
+    tool = AwsDeleteAll()
+
+    def fake(name, params):
+        if name == 'DeleteLogGroup' and params['logGroupName'] == 'b':
+            raise ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'no'}}, name)
+
+    record_calls(monkeypatch, tool, fake)
+    tool.delete_log_groups(REGION)
+    assert [g['logGroupName'] for g in client('logs').describe_log_groups()['logGroups']] == ['b']
+    assert len(tool.errors) == 1
+
+
+def test_every_step_exists():
+    for step in main.REGIONAL_STEPS + main.GLOBAL_STEPS:
+        assert callable(getattr(AwsDeleteAll, step))
+
+
+# --- services -------------------------------------------------------------
+
+def test_more_than_one_page():
+    dynamodb = client('dynamodb')
+    for i in range(105):
+        dynamodb.create_table(TableName=f't{i}', BillingMode='PAY_PER_REQUEST',
+                              KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}],
+                              AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'S'}])
+    assert 'LastEvaluatedTableName' in dynamodb.list_tables()
+    AwsDeleteAll().delete_dynamodb_tables(REGION)
+    assert dynamodb.list_tables()['TableNames'] == []
+
+
+def test_firehose_pages():
+    s3 = {'RoleARN': 'arn:aws:iam::123456789012:role/r', 'BucketARN': 'arn:aws:s3:::b'}
+    for i in range(12):
+        client('firehose').create_delivery_stream(DeliveryStreamName=f's{i:02}', S3DestinationConfiguration=s3)
+    AwsDeleteAll().delete_firehose_delivery_streams(REGION)
+    assert client('firehose').list_delivery_streams()['DeliveryStreamNames'] == []
+
+
+def test_more_than_50_lambda_functions(monkeypatch):
+    # moto does not page list_functions, so the paging of the real API is imitated here.
+    names = [f'f{i}' for i in range(120)]
+    tool = AwsDeleteAll()
+    deleted = []
+
+    class FakePaginator:
+        def paginate(self):
+            for start in range(0, len(names), 50):
+                yield {'Functions': [{'FunctionName': n} for n in names[start:start + 50]]}
+
+    class FakeLambda:
+        def can_paginate(self, operation):
+            return True
+
+        def get_paginator(self, operation):
+            return FakePaginator()
+
+        def delete_function(self, FunctionName):
+            deleted.append(FunctionName)
+
+    monkeypatch.setattr(tool, '_client', lambda *args: FakeLambda())
+    tool.delete_lambda_functions(REGION)
+    assert deleted == names
+
+
+def test_protected_instance_is_terminated():
+    ec2 = client('ec2')
+    instance = ec2.run_instances(ImageId='ami-12c6146b', MinCount=1, MaxCount=1,
+                                 DisableApiTermination=True)['Instances'][0]['InstanceId']
+    AwsDeleteAll().delete_instances(REGION)
+    state = ec2.describe_instances(InstanceIds=[instance])['Reservations'][0]['Instances'][0]['State']['Name']
+    assert state == 'terminated'
+
+
+def test_auto_scaling_group_does_not_bring_instances_back():
+    _, _, subnet = make_vpc()
+    asg = client('autoscaling')
+    asg.create_launch_configuration(LaunchConfigurationName='lc', ImageId='ami-12c6146b', InstanceType='t2.micro')
+    asg.create_auto_scaling_group(AutoScalingGroupName='g', LaunchConfigurationName='lc', MinSize=2, MaxSize=2,
+                                  VPCZoneIdentifier=subnet)
+    AwsDeleteAll(regions=[REGION]).run(assume_yes=True)
+    assert asg.describe_auto_scaling_groups()['AutoScalingGroups'] == []
+    states = {i['State']['Name'] for r in client('ec2').describe_instances()['Reservations'] for i in r['Instances']}
+    assert states <= {'terminated'}
+
+
+def test_vpc_with_nat_gateway_and_crossed_security_groups():
+    ec2, vpc, subnet = make_vpc()
+    ec2.create_nat_gateway(SubnetId=subnet, AllocationId=ec2.allocate_address(Domain='vpc')['AllocationId'])
+    a = ec2.create_security_group(GroupName='a', Description='a', VpcId=vpc)['GroupId']
+    b = ec2.create_security_group(GroupName='b', Description='b', VpcId=vpc)['GroupId']
+    for group, other in ((a, b), (b, a)):
+        ec2.authorize_security_group_ingress(GroupId=group, IpPermissions=[
+            {'IpProtocol': 'tcp', 'FromPort': 1, 'ToPort': 2, 'UserIdGroupPairs': [{'GroupId': other}]}])
+    gateway = ec2.create_internet_gateway()['InternetGateway']['InternetGatewayId']
+    ec2.attach_internet_gateway(InternetGatewayId=gateway, VpcId=vpc)
+    table = ec2.create_route_table(VpcId=vpc)['RouteTable']['RouteTableId']
+    ec2.associate_route_table(RouteTableId=table, SubnetId=subnet)
+    ec2.create_volume(AvailabilityZone='us-east-1a', Size=1)
+
+    AwsDeleteAll(regions=[REGION]).run(assume_yes=True)
+
+    assert ec2.describe_vpcs()['Vpcs'] == []
+    assert ec2.describe_addresses()['Addresses'] == []
+    assert ec2.describe_volumes()['Volumes'] == []
+    assert [g for g in ec2.describe_security_groups()['SecurityGroups'] if g['GroupName'] != 'default'] == []
+
+
+def test_stopped_and_protected_databases():
+    rds = client('rds')
+    common = dict(Engine='postgres', DBInstanceClass='db.t3.micro', AllocatedStorage=20,
+                  MasterUsername='u', MasterUserPassword='password')
+    rds.create_db_instance(DBInstanceIdentifier='stopped', **common)
+    rds.stop_db_instance(DBInstanceIdentifier='stopped')
+    rds.create_db_instance(DBInstanceIdentifier='protected', DeletionProtection=True, **common)
+    rds.create_db_cluster(DBClusterIdentifier='aurora', Engine='aurora-postgresql', DeletionProtection=True,
+                          MasterUsername='u', MasterUserPassword='password')
+    AwsDeleteAll().delete_rds(REGION)
+    assert rds.describe_db_instances()['DBInstances'] == []
+    assert rds.describe_db_clusters()['DBClusters'] == []
+
+
+def test_automated_backup_parameters_are_valid(monkeypatch):
+    # moto has no automated backups, so feed one in. A dry run still validates the parameters.
+    tool = AwsDeleteAll(dry_run=True)
+    calls = record_calls(monkeypatch, tool)
+    monkeypatch.setattr(tool, '_list', lambda *args, **kwargs: [
+        {'Status': 'active', 'DBInstanceIdentifier': 'a', 'DbiResourceId': 'db-A'},
+        {'Status': 'retained', 'DBInstanceIdentifier': 'b', 'DbiResourceId': 'db-B'}])
+    tool.delete_db_instance_automated_backups(REGION)
+    assert calls == [('DeleteDBInstanceAutomatedBackup', {'DbiResourceId': 'db-B'})]
+    assert tool.errors == []
+
+
+def test_task_definitions_go_ten_at_a_time(monkeypatch):
+    ecs = client('ecs')
+    for i in range(23):
+        ecs.register_task_definition(family=f'f{i}', containerDefinitions=[{'name': 'c', 'image': 'i', 'memory': 128}])
+    tool = AwsDeleteAll(dry_run=True)
+    calls = record_calls(monkeypatch, tool)
+    arns = ecs.list_task_definitions()['taskDefinitionArns']
+    monkeypatch.setattr(tool, '_list', lambda *args, **kwargs: arns)
+    tool.delete_ecs_tasks(REGION)
+    assert [len(p['taskDefinitions']) for name, p in calls if name == 'DeleteTaskDefinitions'] == [10, 10, 3]
+
+
+def test_ecs_cluster_waits_for_tasks(monkeypatch):
+    client('ecs').create_cluster(clusterName='c')
+    tool = AwsDeleteAll()
+    attempts = []
+
+    def fake(name, params):
+        if name == 'DeleteCluster':
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise ClientError({'Error': {'Code': 'ClusterContainsTasksException', 'Message': 'busy'}}, name)
+
+    record_calls(monkeypatch, tool, fake)
+    tool.delete_ecs_cluster(REGION)
+    assert len(attempts) == 3
+    assert tool.errors == []
+
+
+def test_versioned_bucket():
+    s3 = client('s3')
+    s3.create_bucket(Bucket='data')
+    s3.put_bucket_versioning(Bucket='data', VersioningConfiguration={'Status': 'Enabled'})
+    for _ in range(3):
+        s3.put_object(Bucket='data', Key='k', Body=b'x')
+    s3.delete_object(Bucket='data', Key='k')
+    AwsDeleteAll().delete_s3_buckets()
+    assert bucket_names() == []
+
+
+def test_cloud_map_namespace_with_a_service():
+    sd = client('servicediscovery')
+    sd.create_http_namespace(Name='n')
+    namespace = sd.list_namespaces()['Namespaces'][0]['Id']
+    sd.create_service(Name='s', NamespaceId=namespace)
+    AwsDeleteAll().delete_namespaces(REGION)
+    assert sd.list_services()['Services'] == []
+    assert sd.list_namespaces()['Namespaces'] == []
+
+
+def test_cloudformation_stack():
+    cf = client('cloudformation')
+    template = '{"Resources": {"Q": {"Type": "AWS::SQS::Queue"}}}'
+    cf.create_stack(StackName='s', TemplateBody=template)
+    AwsDeleteAll().delete_cloudformation_stacks(REGION)
+    assert cf.describe_stacks()['Stacks'] == []
+
+
+def test_protected_cloudformation_stack(monkeypatch):
+    # moto cannot turn termination protection off, so check the calls in a dry run.
+    client('cloudformation').create_stack(StackName='s', TemplateBody='{"Resources": {"Q": {"Type": "AWS::SQS::Queue"}}}',
+                                          EnableTerminationProtection=True)
+    tool = AwsDeleteAll(dry_run=True)
+    calls = record_calls(monkeypatch, tool)
+    tool.delete_cloudformation_stacks(REGION)
+    assert [name for name, params in calls] == ['DescribeStacks', 'UpdateTerminationProtection', 'DeleteStack']
+
+
+def test_global_services_run_once(monkeypatch):
+    runs = []
+    monkeypatch.setattr(AwsDeleteAll, 'delete_route53_hosted_zones_and_record_sets',
+                        lambda self, region_name: runs.append(region_name))
+    AwsDeleteAll(skip=[s for s in main.REGIONAL_STEPS]).run(assume_yes=True)
+    assert len(runs) == 1
+
+
+def test_route53_zone_with_records():
+    r53 = client('route53')
+    zone = r53.create_hosted_zone(Name='example.com', CallerReference='1')['HostedZone']['Id']
+    r53.change_resource_record_sets(HostedZoneId=zone, ChangeBatch={'Changes': [{
+        'Action': 'CREATE', 'ResourceRecordSet': {'Name': 'a.example.com', 'Type': 'A', 'TTL': 60,
+                                                  'ResourceRecords': [{'Value': '1.2.3.4'}]}}]})
+    AwsDeleteAll().delete_route53_hosted_zones_and_record_sets()
+    assert r53.list_hosted_zones()['HostedZones'] == []
+
+
+def test_load_balancers():
+    ec2, vpc, subnet = make_vpc()
+    elb = client('elbv2')
+    lb = elb.create_load_balancer(Name='lb', Subnets=[subnet], Type='network')['LoadBalancers'][0]['LoadBalancerArn']
+    elb.modify_load_balancer_attributes(LoadBalancerArn=lb, Attributes=[
+        {'Key': 'deletion_protection.enabled', 'Value': 'true'}])
+    elb.create_target_group(Name='tg', Protocol='TCP', Port=80, VpcId=vpc)
+    client('elb').create_load_balancer(LoadBalancerName='old', AvailabilityZones=['us-east-1a'], Listeners=[
+        {'Protocol': 'tcp', 'LoadBalancerPort': 80, 'InstancePort': 80}])
+    tool = AwsDeleteAll()
+    for step in ('delete_load_balancer', 'delete_classic_load_balancers', 'delete_target_groups'):
+        getattr(tool, step)(REGION)
+    assert elb.describe_load_balancers()['LoadBalancers'] == []
+    assert elb.describe_target_groups()['TargetGroups'] == []
+    assert client('elb').describe_load_balancers()['LoadBalancerDescriptions'] == []
+
+
+def test_eks_and_elasticache():
+    eks = client('eks')
+    eks.create_cluster(name='c', roleArn='arn:aws:iam::123456789012:role/r', resourcesVpcConfig={})
+    eks.create_nodegroup(clusterName='c', nodegroupName='n', subnets=['subnet-1'],
+                         nodeRole='arn:aws:iam::123456789012:role/r')
+    client('elasticache').create_cache_cluster(CacheClusterId='r', Engine='redis', NumCacheNodes=1,
+                                               CacheNodeType='cache.t3.micro')
+    tool = AwsDeleteAll()
+    tool.delete_eks_clusters(REGION)
+    tool.delete_elasticache(REGION)
+    assert eks.list_clusters()['clusters'] == []
+    # moto leaves a deleted cache cluster in this state forever.
+    assert client('elasticache').describe_cache_clusters()['CacheClusters'][0]['CacheClusterStatus'] == 'deleting'
+
+
+def test_empty_account_runs_every_step_with_valid_parameters():
+    tool = AwsDeleteAll(regions=[REGION], include_global=True)
+    tool.run(assume_yes=True)
+    # Gaps in moto; anything else is a bug in the tool.
+    gaps = ('has not been implemented', 'Not yet implemented', "delete_rds_option_groups failed: 'option_group_name'")
+    unexpected = [e for e in tool.errors if not any(gap in e for gap in gaps)]
+    assert unexpected == []
