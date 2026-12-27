@@ -1,11 +1,15 @@
 """Runs the tool against moto, a local AWS simulator. Never talks to AWS."""
+import http.server
 import inspect
+import json
 import re
 import socket
+import threading
+from datetime import datetime, timedelta, timezone
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError, MetadataRetrievalError
 from moto import mock_aws
 
 import main
@@ -513,6 +517,19 @@ def test_failed_lookup_runs_the_step_unless_the_service_is_not_offered(monkeypat
     assert ('delete_all_sqs' in tool._find_steps(REGION)) == runs
 
 
+@pytest.mark.parametrize('message, runs', [
+    ('Account 123456789012 is not subscribed for QuickSight', False),
+    ('This operation needs the Enterprise edition', True),
+])
+def test_quicksight_without_a_subscription_is_nothing_to_delete(monkeypatch, capsys, message, runs):
+    step = 'delete_quicksight_dashboards_and_analyses'
+    tool = AwsDeleteAll(regions=[REGION])
+    error = ClientError({'Error': {'Code': 'UnsupportedUserEditionException', 'Message': message}}, 'ListDashboards')
+    fail_lookups(monkeypatch, tool, error, 'list_dashboards')
+    assert (step in tool._find_steps(REGION)) == runs
+    assert (f'{step}: lookup failed' in capsys.readouterr().out) == runs
+
+
 def test_defaults_do_not_count(monkeypatch):
     tool = AwsDeleteAll(regions=[REGION], keep_default_vpc=True)
     steps = tool._find_steps(REGION)
@@ -544,6 +561,106 @@ def test_follow_up_steps():
     assert {'delete_db_cluster_snapshots', 'delete_log_groups'} <= set(tool._find_steps(REGION))
     tool.skip = {'delete_log_groups'}
     assert 'delete_log_groups' not in tool._find_steps(REGION)
+
+
+# --- credentials in CloudShell -------------------------------------------
+
+class CredentialEndpoint:
+    """A local credential endpoint. statuses are answered first, then always 200."""
+
+    def __init__(self, seconds_left, statuses=()):
+        self.requests = 0
+        self.statuses = list(statuses)
+        self.seconds_left = seconds_left
+        endpoint = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                endpoint.requests += 1
+                status = endpoint.statuses.pop(0) if endpoint.statuses else 200
+                expires = datetime.now(timezone.utc) + timedelta(seconds=endpoint.seconds_left)
+                body = json.dumps({
+                    'AccessKeyId': f'key{endpoint.requests}', 'SecretAccessKey': 's', 'Token': 't',
+                    'Expiration': expires.strftime('%Y-%m-%dT%H:%M:%SZ')}).encode() if status == 200 else b''
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/creds'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def endpoint():
+    started = []
+
+    def start(*args, **kwargs):
+        started.append(CredentialEndpoint(*args, **kwargs))
+        return started[-1]
+
+    yield start
+    for e in started:
+        e.server.shutdown()
+        e.server.server_close()
+
+
+def test_all_regions_share_one_credential_request(monkeypatch, endpoint):
+    # 5 minutes left: botocore alone would ask for new credentials before every single request.
+    e = endpoint(seconds_left=300)
+    # mock_aws sets keys in the environment, which would win over the endpoint.
+    for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv('AWS_CONTAINER_CREDENTIALS_FULL_URI', e.url)
+    tool = AwsDeleteAll()
+    keys = []
+
+    def work(region):
+        for _ in range(5):
+            tool._client('sqs', region).list_queues()
+            keys.append(tool._session().get_credentials().get_frozen_credentials().access_key)
+
+    tool._in_threads([f'eu-west-{i % 3 + 1}' for i in range(17)], work)
+    assert keys == ['key1'] * 85
+    assert e.requests == 1
+
+
+def test_credentials_are_refreshed_during_a_long_run(endpoint):
+    e = endpoint(seconds_left=300)
+    fetcher = main.SharedContainerFetcher()
+    assert fetcher.retrieve_full_uri(e.url)['AccessKeyId'] == 'key1'
+    fetcher._asked_at -= fetcher.REUSE_SECONDS
+    assert fetcher.retrieve_full_uri(e.url)['AccessKeyId'] == 'key2'
+    # Credentials about to expire are replaced at once.
+    fetcher._credentials['Expiration'] = '2020-01-01T00:00:00Z'
+    assert fetcher.retrieve_full_uri(e.url)['AccessKeyId'] == 'key3'
+
+
+def test_busy_credential_endpoint_is_tried_again(endpoint):
+    e = endpoint(seconds_left=300, statuses=[429] * 7)
+    assert main.SharedContainerFetcher().retrieve_full_uri(e.url)['AccessKeyId'] == 'key8'
+
+
+def test_valid_credentials_are_kept_when_a_refresh_fails(endpoint):
+    e = endpoint(seconds_left=300)
+    fetcher = main.SharedContainerFetcher()
+    fetcher.retrieve_full_uri(e.url)
+    e.statuses = [429] * 100
+    fetcher._asked_at -= fetcher.REUSE_SECONDS
+    assert fetcher.retrieve_full_uri(e.url)['AccessKeyId'] == 'key1'
+
+
+def test_dead_credential_endpoint_fails_without_endless_retries(endpoint):
+    e = endpoint(seconds_left=300, statuses=[429] * 100)
+    fetcher = main.SharedContainerFetcher()
+    for _ in range(2):
+        with pytest.raises(MetadataRetrievalError):
+            fetcher.retrieve_full_uri(e.url)
+    assert e.requests == 15
 
 
 # --- messages -------------------------------------------------------------
