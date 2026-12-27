@@ -430,7 +430,7 @@ class AwsDeleteAll:
         return [r for r in available if (not self.regions or r in self.regions) and r not in self.exclude_regions]
 
     def _confirm(self, regions):
-        """Show what is about to happen and require the account ID to be typed."""
+        """Show what is about to happen and ask y/n. Anything but y or yes cancels."""
         global_steps = [step for step in GLOBAL_STEPS if step not in self.skip] if self.include_global else []
         print(f"AWS account : {self.aws_account_id}")
         print(f"Identity    : {self.caller_arn}")
@@ -440,11 +440,11 @@ class AwsDeleteAll:
         print(f"Default VPCs: {'kept' if self.keep_default_vpc else 'DELETED'}")
         print("This permanently deletes the resources above, and turns off deletion protection where needed.")
         try:
-            answer = input("Type the account ID to continue: ")
+            answer = input("Continue? (y/n): ")
         except EOFError:
             print("No terminal to confirm on. Use --yes to run without a prompt.")
             return False
-        return answer.strip() == self.aws_account_id
+        return answer.strip().lower() in ('y', 'yes')
 
     @staticmethod
     def _in_threads(regions, target):
@@ -1651,7 +1651,7 @@ def _parse_args(argv=None):
     steps = REGIONAL_STEPS + GLOBAL_STEPS
     parser = argparse.ArgumentParser(
         prog='aws-delete-all',
-        description="Permanently deletes the resources of an AWS account. Asks for the account ID first.",
+        description="Permanently deletes the resources of an AWS account. Asks for confirmation first.",
     )
     parser.add_argument('--dry-run', action='store_true', help="show what would be deleted, change nothing")
     parser.add_argument('--yes', action='store_true', help="do not ask for confirmation")

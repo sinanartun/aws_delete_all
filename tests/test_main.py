@@ -67,8 +67,11 @@ def bucket_names():
 
 # --- safety ---------------------------------------------------------------
 
-@pytest.mark.parametrize('answer, deleted', [('', False), ('yes', False), ('999999999999', False), (ACCOUNT, True)])
-def test_needs_the_account_id_to_be_typed(monkeypatch, answer, deleted):
+@pytest.mark.parametrize('answer, deleted', [
+    ('', False), ('n', False), ('no', False), ('yep', False), (ACCOUNT, False),
+    ('y', True), ('Y', True), (' yes ', True),
+])
+def test_only_y_or_yes_deletes(monkeypatch, answer, deleted):
     client('s3').create_bucket(Bucket='data')
     monkeypatch.setattr('builtins.input', lambda prompt: answer)
     AwsDeleteAll(regions=[REGION], include_global=True).run()
