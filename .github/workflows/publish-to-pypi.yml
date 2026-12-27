@@ -36,7 +36,8 @@ permissions:
 jobs:
   test:
     name: Test on Python ${{ matrix.python }}
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: Python 3.9 is not available on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (
@@ -44,6 +45,7 @@ jobs:
         !startsWith(github.event.head_commit.message, 'chore: bump version')
       )
     strategy:
+      fail-fast: false
       matrix:
         # 3.13 is what AWS CloudShell uses.
         python: ['3.9', '3.13']
