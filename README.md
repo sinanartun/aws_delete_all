@@ -28,7 +28,7 @@ pip install aws-delete-all
 ```bash
 aws-delete-all --dry-run
 ```
-3- Delete. The account ID has to be typed first.
+3- Delete. It shows the account and regions, then asks y/n.
 ```bash
 aws-delete-all
 ```
