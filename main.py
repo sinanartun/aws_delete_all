@@ -1,10 +1,12 @@
 import argparse
 import json
 import os
+import socket
 import sys
 from loguru import logger
 import threading
 import time
+from typing import Callable, NamedTuple, Optional
 import boto3
 import botocore.loaders
 import botocore.session
@@ -96,6 +98,157 @@ GLOBAL_STEPS = [
 ]
 
 
+class Lookup(NamedTuple):
+    """A read-only call that tells whether a step has anything to do."""
+    service: str
+    operation: str
+    key: str
+    params: dict = {}
+    # Items for which this is false do not count.
+    counts: Optional[Callable] = None
+
+
+def _not_default(name_key):
+    return lambda group: not group[name_key].startswith('default')
+
+
+# What each regional step deletes. A step only runs in regions where one of its lookups
+# finds something, so every new step needs an entry here. A lookup must also find things
+# that the step can only delete later: a volume that is still attached is free once its
+# instance is gone, so filter out only what will never need deleting.
+LOOKUPS = {
+    'delete_elasticbeanstalk_applications_and_environments': [
+        Lookup('elasticbeanstalk', 'describe_applications', 'Applications')],
+    'delete_cloudformation_stacks': [
+        Lookup('cloudformation', 'describe_stacks', 'Stacks', {}, lambda s: s['StackStatus'] != 'DELETE_COMPLETE')],
+    'delete_eks_clusters': [Lookup('eks', 'list_clusters', 'clusters')],
+    'delete_emr_clusters': [
+        Lookup('emr', 'list_clusters', 'Clusters',
+               {'ClusterStates': ['STARTING', 'BOOTSTRAPPING', 'RUNNING', 'WAITING']})],
+    'delete_auto_scaling_groups': [Lookup('autoscaling', 'describe_auto_scaling_groups', 'AutoScalingGroups')],
+    'delete_all_notebook_instances': [Lookup('sagemaker', 'list_notebook_instances', 'NotebookInstances')],
+    'delete_ecs_cluster': [Lookup('ecs', 'list_clusters', 'clusterArns')],
+    'delete_ecs_tasks': [
+        Lookup('ecs', 'list_task_definitions', 'taskDefinitionArns', {'status': 'ACTIVE'}),
+        Lookup('ecs', 'list_task_definitions', 'taskDefinitionArns', {'status': 'INACTIVE'})],
+    'delete_ecr': [Lookup('ecr', 'describe_repositories', 'repositories')],
+    'delete_instances': [
+        Lookup('ec2', 'describe_instances', 'Reservations',
+               {'Filters': [{'Name': 'instance-state-name', 'Values': ['running', 'pending', 'stopping', 'stopped']}]})],
+    'delete_volumes': [Lookup('ec2', 'describe_volumes', 'Volumes')],
+    'delete_firehose_delivery_streams': [Lookup('firehose', 'list_delivery_streams', 'DeliveryStreamNames')],
+    'delete_all_kinesis_data_streams': [Lookup('kinesis', 'list_streams', 'StreamNames')],
+    'delete_all_redshift_clusters': [Lookup('redshift', 'describe_clusters', 'Clusters')],
+    'delete_redshift_serverless': [
+        Lookup('redshift-serverless', 'list_workgroups', 'workgroups'),
+        Lookup('redshift-serverless', 'list_namespaces', 'namespaces')],
+    'delete_redshift_subnet_groups': [
+        Lookup('redshift', 'describe_cluster_subnet_groups', 'ClusterSubnetGroups', {},
+               lambda g: g['ClusterSubnetGroupName'] != 'default')],
+    'delete_elasticache': [
+        Lookup('elasticache', 'describe_replication_groups', 'ReplicationGroups'),
+        Lookup('elasticache', 'describe_cache_clusters', 'CacheClusters')],
+    'delete_elasticache_serverless': [Lookup('elasticache', 'describe_serverless_caches', 'ServerlessCaches')],
+    'delete_dynamodb_tables': [Lookup('dynamodb', 'list_tables', 'TableNames')],
+    'delete_dynamodb_backups': [Lookup('dynamodb', 'list_backups', 'BackupSummaries')],
+    'delete_peering_connection': [
+        Lookup('ec2', 'describe_vpc_peering_connections', 'VpcPeeringConnections',
+               {'Filters': [{'Name': 'status-code', 'Values': ['pending-acceptance', 'provisioning', 'active']}]})],
+    'delete_load_balancer': [
+        Lookup('elbv2', 'describe_load_balancers', 'LoadBalancers'),
+        # This step also deletes the endpoint services in front of the load balancers.
+        Lookup('ec2', 'describe_vpc_endpoint_service_configurations', 'ServiceConfigurations')],
+    'delete_classic_load_balancers': [Lookup('elb', 'describe_load_balancers', 'LoadBalancerDescriptions')],
+    'delete_target_groups': [Lookup('elbv2', 'describe_target_groups', 'TargetGroups')],
+    'delete_lambda_functions': [Lookup('lambda', 'list_functions', 'Functions')],
+    'delete_lambda_layers': [Lookup('lambda', 'list_layers', 'Layers')],
+    'delete_efs': [Lookup('efs', 'describe_file_systems', 'FileSystems')],
+    'delete_rds_proxies': [Lookup('rds', 'describe_db_proxies', 'DBProxies')],
+    'delete_rds': [
+        Lookup('rds', 'describe_db_instances', 'DBInstances'),
+        Lookup('rds', 'describe_db_clusters', 'DBClusters')],
+    'delete_rds_subnet_groups': [Lookup('rds', 'describe_db_subnet_groups', 'DBSubnetGroups')],
+    'delete_rds_option_groups': [
+        Lookup('rds', 'describe_option_groups', 'OptionGroupsList', {}, _not_default('OptionGroupName'))],
+    'delete_rds_parameter_groups': [
+        Lookup('rds', 'describe_db_parameter_groups', 'DBParameterGroups', {}, _not_default('DBParameterGroupName'))],
+    'delete_db_cluster_parameter_groups': [
+        Lookup('rds', 'describe_db_cluster_parameter_groups', 'DBClusterParameterGroups', {},
+               _not_default('DBClusterParameterGroupName'))],
+    'delete_db_cluster_snapshots': [
+        Lookup('rds', 'describe_db_cluster_snapshots', 'DBClusterSnapshots', {'SnapshotType': 'manual'})],
+    'delete_db_instance_automated_backups': [
+        Lookup('rds', 'describe_db_instance_automated_backups', 'DBInstanceAutomatedBackups')],
+    'delete_endpoints': [
+        Lookup('ec2', 'describe_vpc_endpoints', 'VpcEndpoints', {},
+               lambda e: e.get('State', '').lower() not in ('deleting', 'deleted'))],
+    'delete_nat_gateways': [
+        Lookup('ec2', 'describe_nat_gateways', 'NatGateways',
+               {'Filters': [{'Name': 'state', 'Values': ['pending', 'available']}]})],
+    'delete_route_tables': [
+        Lookup('ec2', 'describe_route_tables', 'RouteTables', {},
+               lambda t: not any(a.get('Main') for a in t['Associations']))],
+    'delete_network_interface': [Lookup('ec2', 'describe_network_interfaces', 'NetworkInterfaces')],
+    'delete_subnets': [Lookup('ec2', 'describe_subnets', 'Subnets')],
+    'delete_sg': [
+        Lookup('ec2', 'describe_security_groups', 'SecurityGroups', {}, lambda g: g['GroupName'] != 'default')],
+    'delete_elastic_ip': [Lookup('ec2', 'describe_addresses', 'Addresses')],
+    'delete_internet_gateway': [Lookup('ec2', 'describe_internet_gateways', 'InternetGateways')],
+    'delete_vpc': [Lookup('ec2', 'describe_vpcs', 'Vpcs')],
+    'delete_all_sqs': [Lookup('sqs', 'list_queues', 'QueueUrls')],
+    'delete_namespaces': [
+        Lookup('servicediscovery', 'list_namespaces', 'Namespaces'),
+        Lookup('servicediscovery', 'list_services', 'Services')],
+    'delete_launch_templates': [Lookup('ec2', 'describe_launch_templates', 'LaunchTemplates')],
+    'delete_key_pairs': [Lookup('ec2', 'describe_key_pairs', 'KeyPairs')],
+    'delete_amis': [Lookup('ec2', 'describe_images', 'Images', {'Owners': ['self']})],
+    'delete_all_secrets': [Lookup('secretsmanager', 'list_secrets', 'SecretList')],
+    'delete_rest_apis': [Lookup('apigateway', 'get_rest_apis', 'items')],
+    'delete_http_apis': [Lookup('apigatewayv2', 'get_apis', 'Items')],
+    # Rules are listed per event bus, see _lookup_items.
+    'delete_eventbridge_rules': [Lookup('events', 'list_rules', 'Rules')],
+    'delete_cognito_user_pools': [Lookup('cognito-idp', 'list_user_pools', 'UserPools', {'MaxResults': 60})],
+    'delete_cognito_identity_pools': [
+        Lookup('cognito-identity', 'list_identity_pools', 'IdentityPools', {'PaginationConfig': {'PageSize': 60}})],
+    'delete_sns_topics': [Lookup('sns', 'list_topics', 'Topics')],
+    'delete_step_functions_state_machines': [Lookup('stepfunctions', 'list_state_machines', 'stateMachines')],
+    'delete_codebuild_projects': [Lookup('codebuild', 'list_projects', 'projects')],
+    'delete_cloudwatch_alarms_and_dashboards': [
+        Lookup('cloudwatch', 'describe_alarms', 'MetricAlarms'),
+        Lookup('cloudwatch', 'list_dashboards', 'DashboardEntries')],
+    'delete_codecommit_repositories': [Lookup('codecommit', 'list_repositories', 'repositories')],
+    'delete_codepipeline_pipelines': [Lookup('codepipeline', 'list_pipelines', 'pipelines')],
+    'delete_codedeploy_applications_and_deployment_groups': [
+        Lookup('codedeploy', 'list_applications', 'applications')],
+    'delete_quicksight_dashboards_and_analyses': [
+        Lookup('quicksight', 'list_dashboards', 'DashboardSummaryList'),
+        Lookup('quicksight', 'list_analyses', 'AnalysisSummaryList', {}, lambda a: a.get('Status') != 'DELETED'),
+        Lookup('quicksight', 'list_data_sets', 'DataSetSummaries')],
+    'delete_athena_saved_queries': [Lookup('athena', 'list_named_queries', 'NamedQueryIds')],
+    'delete_glue_jobs_workflows_crawlers': [
+        Lookup('glue', 'get_jobs', 'Jobs'),
+        Lookup('glue', 'list_workflows', 'Workflows'),
+        Lookup('glue', 'get_crawlers', 'Crawlers')],
+    'delete_config_recorders_and_delivery_channels': [
+        Lookup('config', 'describe_configuration_recorders', 'ConfigurationRecorders'),
+        Lookup('config', 'describe_delivery_channels', 'DeliveryChannels')],
+    'delete_log_groups': [Lookup('logs', 'describe_log_groups', 'logGroups')],
+}
+
+# The parts of a VPC that stay when the default VPC is kept.
+VPC_LOOKUPS = ('describe_vpcs', 'describe_subnets', 'describe_route_tables', 'describe_internet_gateways')
+
+# Deleting one thing can create another after the lookups were done. These steps
+# therefore also run when one of the steps on the right does.
+FOLLOW_UPS = {
+    'delete_instances': ('delete_auto_scaling_groups',),  # an instance that was just being launched
+    'delete_volumes': ('delete_auto_scaling_groups',),
+    'delete_db_cluster_snapshots': ('delete_cloudformation_stacks',),  # DeletionPolicy: Snapshot
+    # Functions, builds and stacks log until they are gone.
+    'delete_log_groups': tuple(step for step in REGIONAL_STEPS if step != 'delete_log_groups'),
+}
+
+
 class AwsDeleteAll:
     def __init__(self, profile=None, dry_run=False, regions=None, exclude_regions=(),
                  skip=(), include_global=None, keep_default_vpc=False):
@@ -126,6 +279,8 @@ class AwsDeleteAll:
         self.retry_delay = 10
         self.waiter_delay = 5
         self.final_pass = False
+        # Regions where CloudFormation stacks were found.
+        self.stack_regions = set()
         self._local = threading.local()
         self._loader = botocore.loaders.create_loader()
 
@@ -171,21 +326,37 @@ class AwsDeleteAll:
     @staticmethod
     def _list(client, operation, key, **kwargs):
         """Call a list/describe operation and return the items of every page."""
+        return list(AwsDeleteAll._iterate(client, operation, key, **kwargs))
+
+    @staticmethod
+    def _iterate(client, operation, key, **kwargs):
+        """Like _list, but only fetches a page once its items are needed."""
         if client.can_paginate(operation):
-            pages = client.get_paginator(operation).paginate(**kwargs)
-            return [item for page in pages for item in page.get(key) or []]
-        items = []
+            for page in client.get_paginator(operation).paginate(**kwargs):
+                yield from page.get(key) or []
+            return
         while True:
             response = getattr(client, operation)(**kwargs)
-            items.extend(response.get(key) or [])
+            yield from response.get(key) or []
             if not response.get('NextToken'):
-                return items
+                return
             kwargs['NextToken'] = response['NextToken']
 
     @staticmethod
     def _is_gone(error):
         code = error.response.get('Error', {}).get('Code', '')
         return 'NotFound' in code or code.startswith('NoSuch')
+
+    @staticmethod
+    def _has_no_endpoint(error):
+        """True when the host name of the service does not exist: it is not offered in this region."""
+        if not isinstance(error, EndpointConnectionError):
+            return False
+        reason = error.kwargs.get('error')
+        while reason is not None and not isinstance(reason, socket.gaierror):
+            reason = reason.__cause__
+        # Other codes, like EAI_AGAIN, only mean that the DNS lookup itself failed.
+        return reason is not None and reason.errno == socket.EAI_NONAME
 
     def _delete_each(self, region_name, kind, items, delete, name=str):
         """Call delete(item) for every item. One failure never stops the others.
@@ -340,7 +511,8 @@ class AwsDeleteAll:
                 self._run_step(step, 'us-east-1')
         # Stacks that failed earlier (for example on a bucket with objects) can go now.
         self.final_pass = True
-        self._in_threads(regions, lambda region: self._run_step('delete_cloudformation_stacks', region))
+        self._in_threads([region for region in regions if region in self.stack_regions],
+                         lambda region: self._run_step('delete_cloudformation_stacks', region))
 
         if self.errors:
             logger.warning(f"Finished with {len(self.errors)} error(s):")
@@ -352,9 +524,72 @@ class AwsDeleteAll:
         return True
 
     def delete_resources(self, region_name):
-        logger.info(f"Working on {region_name}")
-        for step in REGIONAL_STEPS:
+        logger.info(f"{region_name}: looking for services in use")
+        steps = self._find_steps(region_name)
+        if 'delete_cloudformation_stacks' in steps:
+            self.stack_regions.add(region_name)
+        for step in steps:
             self._run_step(step, region_name)
+
+    def _find_steps(self, region_name):
+        """Return the steps that have something to delete in this region, in order."""
+        clients = {}
+        kept_vpcs = None
+        found = {}
+        unchecked = []
+        missing = set()
+        for step in REGIONAL_STEPS:
+            if step in self.skip:
+                continue
+            try:
+                if kept_vpcs is None:
+                    kept_vpcs = self._default_vpc_ids(region_name)
+                for lookup in LOOKUPS[step]:
+                    if lookup.service in missing:
+                        continue
+                    if lookup.service not in clients:
+                        clients[lookup.service] = self._client(lookup.service, region_name)
+                    if any(self._lookup_items(clients[lookup.service], lookup, kept_vpcs)):
+                        found[step] = lookup.service
+                        break
+            except Exception as e:
+                if self._has_no_endpoint(e):
+                    missing.add(lookup.service)
+                    continue
+                # Not knowing is no reason to leave something behind. The step
+                # looks again by itself, and reports the error if there still is one.
+                logger.debug(f"{region_name}: {step}: lookup failed: {e}")
+                unchecked.append(step)
+
+        services = sorted(set(found.values()))
+        logger.info(f"{region_name}: services found: {', '.join(services) or 'none'}")
+        if missing:
+            logger.info(f"{region_name}: services not offered here: {', '.join(sorted(missing))}")
+        if unchecked:
+            logger.info(f"{region_name}: could not look up, trying anyway: {', '.join(unchecked)}")
+        wanted = {*found, *unchecked}
+        wanted |= {step for step, causes in FOLLOW_UPS.items() if wanted.intersection(causes)}
+        return [step for step in REGIONAL_STEPS if step in wanted and step not in self.skip]
+
+    def _lookup_items(self, client, lookup, kept_vpcs):
+        """Yield True for every item of a lookup that has to be deleted."""
+        params = dict(lookup.params)
+        if lookup.service == 'quicksight':
+            params['AwsAccountId'] = self.aws_account_id
+        if lookup.operation == 'list_rules':
+            variants = [{**params, 'EventBusName': bus['Name']}
+                        for bus in self._iterate(client, 'list_event_buses', 'EventBuses')]
+        else:
+            variants = [params]
+        for variant in variants:
+            for item in self._iterate(client, lookup.operation, lookup.key, **variant):
+                if lookup.counts and not lookup.counts(item):
+                    continue
+                if kept_vpcs and lookup.operation in VPC_LOOKUPS:
+                    vpc_ids = {item.get('VpcId'), *(a.get('VpcId') for a in item.get('Attachments', []))}
+                    if vpc_ids & kept_vpcs:
+                        continue
+                yield True
 
     def delete_config_recorders_and_delivery_channels(self, region_name):
         client = self._client('config', region_name)

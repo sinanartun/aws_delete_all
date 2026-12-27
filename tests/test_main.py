@@ -1,7 +1,9 @@
 """Runs the tool against moto, a local AWS simulator. Never talks to AWS."""
+import socket
+
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from moto import mock_aws
 
 import main
@@ -138,6 +140,7 @@ def test_default_vpc(keep):
 # --- one failure must not stop the rest -----------------------------------
 
 def test_failed_step_does_not_stop_the_region(monkeypatch):
+    client('ec2').run_instances(ImageId='ami-12c6146b', MinCount=1, MaxCount=1)
     client('sqs').create_queue(QueueName='q')
 
     def boom(self, region_name):
@@ -404,10 +407,135 @@ def test_eks_and_elasticache():
     assert client('elasticache').describe_cache_clusters()['CacheClusters'][0]['CacheClusterStatus'] == 'deleting'
 
 
-def test_empty_account_runs_every_step_with_valid_parameters():
-    tool = AwsDeleteAll(regions=[REGION], include_global=True)
+# Gaps in moto; anything else is a bug in the tool.
+MOTO_GAPS = ('has not been implemented', 'Not yet implemented', "delete_rds_option_groups failed: 'option_group_name'")
+
+
+def test_every_step_has_valid_parameters_in_an_empty_account():
+    tool = AwsDeleteAll(regions=[REGION])
+    for step in main.REGIONAL_STEPS + main.GLOBAL_STEPS:
+        tool._run_step(step, REGION)
+    assert [e for e in tool.errors if not any(gap in e for gap in MOTO_GAPS)] == []
+
+
+# --- only what a region has ----------------------------------------------
+
+def run_steps(monkeypatch, tool):
+    """Run the tool and return the (region, step) pairs it ran."""
+    ran = []
+    original = tool._run_step
+
+    def run_step(step, region_name):
+        ran.append((region_name, step))
+        original(step, region_name)
+
+    monkeypatch.setattr(tool, '_run_step', run_step)
     tool.run(assume_yes=True)
-    # Gaps in moto; anything else is a bug in the tool.
-    gaps = ('has not been implemented', 'Not yet implemented', "delete_rds_option_groups failed: 'option_group_name'")
-    unexpected = [e for e in tool.errors if not any(gap in e for gap in gaps)]
-    assert unexpected == []
+    return ran
+
+
+def fail_lookups(monkeypatch, tool, error, *operations):
+    """Make the lookups with these operations raise error."""
+    original = tool._iterate
+
+    def iterate(client, operation, key, **kwargs):
+        if operation in operations:
+            raise error
+        return original(client, operation, key, **kwargs)
+
+    monkeypatch.setattr(tool, '_iterate', iterate)
+
+
+def test_every_regional_step_has_a_lookup():
+    assert set(main.LOOKUPS) == set(main.REGIONAL_STEPS)
+    assert set(main.FOLLOW_UPS) <= set(main.REGIONAL_STEPS)
+
+
+def test_lookups_are_read_only_and_valid(monkeypatch):
+    tool = AwsDeleteAll()
+    calls = record_calls(monkeypatch, tool)
+    failures = []
+    for step, lookups in main.LOOKUPS.items():
+        for lookup in lookups:
+            try:
+                list(tool._lookup_items(tool._client(lookup.service, REGION), lookup, set()))
+            except (NotImplementedError, ClientError, KeyError) as e:
+                failures.append(f"{step} failed: {e}")
+    assert len(calls) >= len(main.LOOKUPS)
+    assert [name for name, params in calls if not name.startswith(main.READ_ONLY_PREFIXES)] == []
+    assert [f for f in failures if not any(gap in f for gap in MOTO_GAPS)] == []
+
+
+def test_lookup_keys_exist_in_the_api():
+    # A misspelled key would look like an empty region.
+    for lookups in main.LOOKUPS.values():
+        for lookup in lookups:
+            c = client(lookup.service)
+            shape = c.meta.service_model.operation_model(c.meta.method_to_api_mapping[lookup.operation]).output_shape
+            assert shape.members[lookup.key].type_name == 'list', lookup
+
+
+def test_only_steps_with_resources_run_in_each_region(monkeypatch):
+    client('sqs').create_queue(QueueName='q')
+    boto3.client('sns', region_name='eu-west-1').create_topic(Name='t')
+    tool = AwsDeleteAll(regions=[REGION, 'eu-west-1'], keep_default_vpc=True)
+    # moto cannot answer every lookup, so leave those steps out.
+    tool.skip = set(main.REGIONAL_STEPS) - {
+        'delete_all_sqs', 'delete_sns_topics', 'delete_vpc', 'delete_subnets', 'delete_internet_gateway',
+        'delete_instances', 'delete_cloudformation_stacks', 'delete_log_groups'}
+    ran = run_steps(monkeypatch, tool)
+    assert sorted(ran) == [
+        ('eu-west-1', 'delete_log_groups'), ('eu-west-1', 'delete_sns_topics'),
+        ('us-east-1', 'delete_all_sqs'), ('us-east-1', 'delete_log_groups')]
+    assert not client('sqs').list_queues().get('QueueUrls')
+    assert not boto3.client('sns', region_name='eu-west-1').list_topics()['Topics']
+
+
+def no_connection(code):
+    cause = socket.gaierror(code, 'no such host')
+    return EndpointConnectionError(endpoint_url='https://sqs', error=cause)
+
+
+@pytest.mark.parametrize('error, runs', [
+    (ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'no'}}, 'ListQueues'), True),
+    (no_connection(socket.EAI_AGAIN), True),
+    (no_connection(socket.EAI_NONAME), False),
+])
+def test_failed_lookup_runs_the_step_unless_the_service_is_not_offered(monkeypatch, error, runs):
+    client('sqs').create_queue(QueueName='q')
+    tool = AwsDeleteAll(regions=[REGION])
+    fail_lookups(monkeypatch, tool, error, 'list_queues')
+    assert ('delete_all_sqs' in tool._find_steps(REGION)) == runs
+
+
+def test_defaults_do_not_count(monkeypatch):
+    tool = AwsDeleteAll(regions=[REGION], keep_default_vpc=True)
+    steps = tool._find_steps(REGION)
+    for step in ('delete_vpc', 'delete_subnets', 'delete_internet_gateway', 'delete_route_tables', 'delete_sg',
+                 'delete_eventbridge_rules'):
+        assert step not in steps
+    assert 'delete_vpc' in AwsDeleteAll(regions=[REGION])._find_steps(REGION)
+
+
+def test_rule_on_a_custom_event_bus_is_found():
+    events = client('events')
+    events.create_event_bus(Name='custom')
+    events.put_rule(Name='r', EventBusName='custom', EventPattern='{"source": ["x"]}')
+    AwsDeleteAll(regions=[REGION]).run(assume_yes=True)
+    assert events.list_rules(EventBusName='custom')['Rules'] == []
+
+
+def test_attached_volume_is_found_before_it_is_free():
+    ec2 = client('ec2')
+    instance = ec2.run_instances(ImageId='ami-12c6146b', MinCount=1, MaxCount=1)['Instances'][0]['InstanceId']
+    volume = ec2.create_volume(AvailabilityZone='us-east-1a', Size=1)['VolumeId']
+    ec2.attach_volume(VolumeId=volume, InstanceId=instance, Device='/dev/sdf')
+    assert 'delete_volumes' in AwsDeleteAll(regions=[REGION])._find_steps(REGION)
+
+
+def test_follow_up_steps():
+    client('cloudformation').create_stack(StackName='s', TemplateBody='{"Resources": {"Q": {"Type": "AWS::SQS::Queue"}}}')
+    tool = AwsDeleteAll(regions=[REGION])
+    assert {'delete_db_cluster_snapshots', 'delete_log_groups'} <= set(tool._find_steps(REGION))
+    tool.skip = {'delete_log_groups'}
+    assert 'delete_log_groups' not in tool._find_steps(REGION)
