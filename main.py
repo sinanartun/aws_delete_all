@@ -413,6 +413,12 @@ class AwsDeleteAll:
                 and 'not subscribed' in error.response['Error'].get('Message', ''))
 
     @staticmethod
+    def _is_not_enabled(error):
+        """True when AWS refuses a service because the account is not signed up for it."""
+        return (isinstance(error, ClientError)
+                and error.response.get('Error', {}).get('Code') in ('SubscriptionRequiredException', 'OptInRequired'))
+
+    @staticmethod
     def _has_no_endpoint(error):
         """True when the host name of the service does not exist: it is not offered in this region."""
         if not isinstance(error, EndpointConnectionError):
@@ -597,6 +603,7 @@ class AwsDeleteAll:
         found = {}
         unchecked = []
         missing = set()
+        not_enabled = {}
         for step in REGIONAL_STEPS:
             if step in self.skip:
                 continue
@@ -608,9 +615,15 @@ class AwsDeleteAll:
                         continue
                     if lookup.service not in clients:
                         clients[lookup.service] = self._client(lookup.service, region_name)
-                    if any(self._lookup_items(clients[lookup.service], lookup, kept_vpcs)):
-                        found[step] = lookup.service
-                        break
+                    try:
+                        if any(self._lookup_items(clients[lookup.service], lookup, kept_vpcs)):
+                            found[step] = lookup.service
+                            break
+                    except ClientError as e:
+                        if not self._is_not_enabled(e):
+                            raise
+                        # The other lookups of the step can be for another service.
+                        not_enabled[step] = lookup.service
             except Exception as e:
                 if self._has_no_endpoint(e):
                     missing.add(lookup.service)
@@ -622,15 +635,22 @@ class AwsDeleteAll:
                 logger.debug(f"{step}: lookup failed: {e}")
                 unchecked.append(step)
 
+        # The step itself would only be refused in the same way.
+        not_enabled = {step: service for step, service in not_enabled.items()
+                       if step not in found and step not in unchecked}
         services = sorted(set(found.values()))
         logger.info(f"Services found: {', '.join(services) or 'none'}")
         if missing:
             logger.info(f"Services not offered here: {', '.join(sorted(missing))}")
+        if not_enabled:
+            logger.info("Not enabled for this account, could not be checked: "
+                        f"{', '.join(sorted(set(not_enabled.values())))}")
         if unchecked:
             logger.info(f"Could not look up, trying anyway: {', '.join(unchecked)}")
         wanted = {*found, *unchecked}
         wanted |= {step for step, causes in FOLLOW_UPS.items() if wanted.intersection(causes)}
-        return [step for step in REGIONAL_STEPS if step in wanted and step not in self.skip]
+        return [step for step in REGIONAL_STEPS
+                if step in wanted and step not in self.skip and step not in not_enabled]
 
     def _lookup_items(self, client, lookup, kept_vpcs):
         """Yield True for every item of a lookup that has to be deleted."""

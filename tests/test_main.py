@@ -530,6 +530,39 @@ def test_quicksight_without_a_subscription_is_nothing_to_delete(monkeypatch, cap
     assert (f'{step}: lookup failed' in capsys.readouterr().out) == runs
 
 
+def not_enabled(code='SubscriptionRequiredException'):
+    message = 'The AWS Access Key Id needs a subscription for the service'
+    return ClientError({'Error': {'Code': code, 'Message': message}}, 'Lookup')
+
+
+@pytest.mark.parametrize('code', ['SubscriptionRequiredException', 'OptInRequired'])
+def test_service_that_is_not_enabled_is_reported_but_is_no_error(monkeypatch, capsys, code):
+    client('sqs').create_queue(QueueName='q')
+    tool = AwsDeleteAll(regions=[REGION])
+    # Log groups are also a follow-up of every other step.
+    tool.skip = set(main.REGIONAL_STEPS) - {'delete_all_kinesis_data_streams', 'delete_all_sqs', 'delete_log_groups'}
+    fail_lookups(monkeypatch, tool, not_enabled(code), 'list_streams', 'describe_log_groups')
+    assert tool.run(assume_yes=True)
+    assert 'Not enabled for this account, could not be checked: kinesis, logs' in capsys.readouterr().out
+    assert not client('sqs').list_queues().get('QueueUrls')
+
+
+def test_other_lookups_of_a_step_still_count_when_one_service_is_not_enabled(monkeypatch):
+    tool = AwsDeleteAll(regions=[REGION])
+    tool.skip = set(main.REGIONAL_STEPS) - {'delete_load_balancer'}
+    original = tool._lookup_items
+
+    def lookup_items(c, lookup, kept_vpcs):
+        if lookup.service == 'elbv2':
+            raise not_enabled()
+        if lookup.operation == 'describe_vpc_endpoint_service_configurations':
+            return iter([True])
+        return original(c, lookup, kept_vpcs)
+
+    monkeypatch.setattr(tool, '_lookup_items', lookup_items)
+    assert tool._find_steps(REGION) == ['delete_load_balancer']
+
+
 def test_defaults_do_not_count(monkeypatch):
     tool = AwsDeleteAll(regions=[REGION], keep_default_vpc=True)
     steps = tool._find_steps(REGION)

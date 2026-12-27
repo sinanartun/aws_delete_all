@@ -13,7 +13,7 @@
 ## Introduction
 This script is designed to clean up various resources within specific AWS regions in parallel using Python threading. This script uses `boto3`, the AWS SDK for Python, and checks the version of `boto3` currently installed on your system against the latest available version.
 
-The script creates a thread for each AWS region and works on all regions concurrently. In each region it first looks up which services have resources there, and then only runs the delete steps for those. If a lookup fails, for example because of a missing permission, the step runs anyway so that nothing is left behind unnoticed.
+The script creates a thread for each AWS region and works on all regions concurrently. In each region it first looks up which services have resources there, and then only runs the delete steps for those. If a lookup fails, for example because of a missing permission, the step runs anyway so that nothing is left behind unnoticed. Services that AWS refuses because the account is not signed up for them are skipped and listed as `Not enabled for this account, could not be checked`; they do not count as errors.
 
 ![Demo GIF](https://i.imgur.com/UHYNru5.gif)
 
