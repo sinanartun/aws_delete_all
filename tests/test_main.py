@@ -1,4 +1,6 @@
 """Runs the tool against moto, a local AWS simulator. Never talks to AWS."""
+import inspect
+import re
 import socket
 
 import boto3
@@ -408,7 +410,7 @@ def test_eks_and_elasticache():
 
 
 # Gaps in moto; anything else is a bug in the tool.
-MOTO_GAPS = ('has not been implemented', 'Not yet implemented', "delete_rds_option_groups failed: 'option_group_name'")
+MOTO_GAPS = ('has not been implemented', 'Not yet implemented', "delete_rds_option_groups: failed: 'option_group_name'")
 
 
 def test_every_step_has_valid_parameters_in_an_empty_account():
@@ -460,7 +462,7 @@ def test_lookups_are_read_only_and_valid(monkeypatch):
             try:
                 list(tool._lookup_items(tool._client(lookup.service, REGION), lookup, set()))
             except (NotImplementedError, ClientError, KeyError) as e:
-                failures.append(f"{step} failed: {e}")
+                failures.append(f"{step}: failed: {e}")
     assert len(calls) >= len(main.LOOKUPS)
     assert [name for name, params in calls if not name.startswith(main.READ_ONLY_PREFIXES)] == []
     assert [f for f in failures if not any(gap in f for gap in MOTO_GAPS)] == []
@@ -539,3 +541,79 @@ def test_follow_up_steps():
     assert {'delete_db_cluster_snapshots', 'delete_log_groups'} <= set(tool._find_steps(REGION))
     tool.skip = {'delete_log_groups'}
     assert 'delete_log_groups' not in tool._find_steps(REGION)
+
+
+# --- messages -------------------------------------------------------------
+
+LINE = re.compile(r'\d\d:\d\d:\d\d \| (DEBUG|INFO|SUCCESS|WARNING|ERROR) +\| (global|[a-z]+-[a-z]+-\d) +\| (\[DRY RUN\] )?\S')
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_every_line_has_the_same_format(capsys, dry_run):
+    client('s3').create_bucket(Bucket='data')
+    client('sqs').create_queue(QueueName='q')
+    client('sns').create_topic(Name='t')
+    AwsDeleteAll(regions=[REGION], include_global=True, dry_run=dry_run).run(assume_yes=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if not LINE.match(line)] == []
+    done = 'would be deleted' if dry_run else 'delete requested'
+    assert any(re.search(rf'us-east-1 +\| .*SNS topic arn:.*: {done}$', line) for line in lines)
+    assert any(re.search(rf'global +\| .*S3 bucket data: {done}$', line) for line in lines)
+
+
+def test_errors_name_their_region(monkeypatch):
+    client('sns').create_topic(Name='t')
+    tool = AwsDeleteAll(regions=[REGION])
+
+    def fake(name, params):
+        if name == 'DeleteTopic':
+            raise ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'no'}}, name)
+
+    record_calls(monkeypatch, tool, fake)
+    tool._run_step('delete_sns_topics', REGION)
+    assert len(tool.errors) == 1
+    assert tool.errors[0].startswith('us-east-1 | SNS topic arn:')
+
+
+def test_messages_do_not_repeat_the_region():
+    source = inspect.getsource(main)
+    assert not re.search(r'logger\.\w+\(\s*f?"[^"]*\{region_name\}', source)
+
+
+def test_protected_tables_secrets_and_user_pools():
+    client('dynamodb').create_table(TableName='t', BillingMode='PAY_PER_REQUEST', DeletionProtectionEnabled=True,
+                                    KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}],
+                                    AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'S'}])
+    client('secretsmanager').create_secret(Name='plain', SecretString='x')
+    client('secretsmanager').create_secret(Name='copied', SecretString='x', AddReplicaRegions=[{'Region': 'eu-west-1'}])
+    client('cognito-idp').create_user_pool(PoolName='p', DeletionProtection='ACTIVE')
+    tool = AwsDeleteAll()
+    for step in ('delete_dynamodb_tables', 'delete_all_secrets', 'delete_cognito_user_pools'):
+        tool._run_step(step, REGION)
+    assert tool.errors == []
+    assert client('dynamodb').list_tables()['TableNames'] == []
+    assert client('secretsmanager').list_secrets()['SecretList'] == []
+    assert client('cognito-idp').list_user_pools(MaxResults=60)['UserPools'] == []
+
+
+def test_rest_api_config_recorder_and_distribution():
+    client('apigateway').create_rest_api(name='api')
+    config = client('config')
+    config.put_configuration_recorder(ConfigurationRecorder={'name': 'r', 'roleARN': 'arn:aws:iam::123456789012:role/r'})
+    config.put_delivery_channel(DeliveryChannel={'name': 'c', 's3BucketName': 'b'})
+    config.start_configuration_recorder(ConfigurationRecorderName='r')
+    client('cloudfront').create_distribution(DistributionConfig={
+        'CallerReference': '1', 'Comment': '', 'Enabled': True,
+        'Origins': {'Quantity': 1, 'Items': [{'Id': 'o', 'DomainName': 'b.s3.amazonaws.com',
+                                              'S3OriginConfig': {'OriginAccessIdentity': ''}}]},
+        'DefaultCacheBehavior': {'TargetOriginId': 'o', 'ViewerProtocolPolicy': 'allow-all', 'MinTTL': 0,
+                                 'ForwardedValues': {'QueryString': False, 'Cookies': {'Forward': 'none'}}}})
+    tool = AwsDeleteAll()
+    for step in ('delete_rest_apis', 'delete_config_recorders_and_delivery_channels',
+                 'delete_cloudfront_distributions'):
+        tool._run_step(step, REGION)
+    assert tool.errors == []
+    assert client('apigateway').get_rest_apis()['items'] == []
+    assert config.describe_configuration_recorders()['ConfigurationRecorders'] == []
+    assert config.describe_delivery_channels()['DeliveryChannels'] == []
+    assert not client('cloudfront').list_distributions()['DistributionList'].get('Items')

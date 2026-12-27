@@ -253,17 +253,20 @@ class AwsDeleteAll:
     def __init__(self, profile=None, dry_run=False, regions=None, exclude_regions=(),
                  skip=(), include_global=None, keep_default_vpc=False):
         self.dry_run = dry_run
+        # Every line reads "time | level | region | message". Messages about a resource read
+        # "<kind> <name>: <what happened>", and the region comes from logger.contextualize.
         prefix = "[DRY RUN] " if dry_run else ""
         logger.remove()
+        logger.configure(extra={'region': 'global'})
         logger.add(
             sink=sys.stdout,
-            format="<level>{time:HH:mm:ss}</level>|<level>{level: <8}</level>|{line: <4}| <level>"
-                   + prefix + "{message}</level>",
+            format="<level>{time:HH:mm:ss} | {level: <7} | {extra[region]: <14} | " + prefix + "{message}</level>",
             level="DEBUG"
         )
         # Every error is also collected so run() can print a summary at the end.
         self.errors = []
-        logger.add(sink=lambda message: self.errors.append(message.record["message"]), level="ERROR", format="{message}")
+        logger.add(sink=lambda message: self.errors.append(str(message).rstrip('\n')), level="ERROR",
+                   format="{extra[region]} | {message}")
 
         self.profile = profile
         self.regions = list(regions or [])
@@ -365,21 +368,20 @@ class AwsDeleteAll:
         """
         if not items:
             return []
-        logger.warning(f"{region_name}: {kind} found: {len(items)}")
         accepted = []
-        for item in items:
-            try:
-                delete(item)
-            except ClientError as e:
-                if self._is_gone(e):
-                    logger.info(f"{region_name}: {kind} {name(item)} is already gone")
+        with logger.contextualize(region=region_name):
+            logger.info(f"{kind}: {len(items)} found")
+            for item in items:
+                try:
+                    delete(item)
+                except Exception as e:
+                    if isinstance(e, ClientError) and self._is_gone(e):
+                        logger.info(f"{kind} {name(item)}: already gone")
+                    else:
+                        logger.error(f"{kind} {name(item)}: could not delete: {e}")
                 else:
-                    logger.error(f"{region_name}: could not delete {kind} {name(item)}: {e}")
-            except Exception as e:
-                logger.error(f"{region_name}: could not delete {kind} {name(item)}: {e}")
-            else:
-                logger.success(f"{region_name}: delete requested for {kind} {name(item)}")
-                accepted.append(item)
+                    logger.success(f"{kind} {name(item)}: {'would be deleted' if self.dry_run else 'delete requested'}")
+                    accepted.append(item)
         return accepted
 
     def _poll(self, what, is_done, timeout=600, delay=10):
@@ -396,7 +398,7 @@ class AwsDeleteAll:
                     return True
                 raise
             if time.monotonic() >= deadline:
-                logger.error(f"Timed out after {timeout}s waiting for {what}")
+                logger.error(f"{what}: gave up waiting after {timeout}s")
                 return False
             time.sleep(delay)
 
@@ -408,7 +410,7 @@ class AwsDeleteAll:
                 WaiterConfig={'Delay': delay, 'MaxAttempts': attempts}, **kwargs)
             return True
         except WaiterError as e:
-            logger.error(f"Gave up waiting for {waiter_name} {kwargs}: {e}")
+            logger.error(f"{waiter_name.replace('_', ' ')} {kwargs}: gave up waiting: {e}")
             return False
 
     def _default_vpc_ids(self, region_name):
@@ -457,12 +459,13 @@ class AwsDeleteAll:
         """Run one step. An error is logged and never stops the steps after it."""
         if step in self.skip:
             return
-        try:
-            getattr(self, step)(region_name)
-        except EndpointConnectionError:
-            logger.warning(f"{region_name}: {step}: the service has no reachable endpoint in this region")
-        except Exception as e:
-            logger.error(f"{region_name}: {step} failed: {e}")
+        with logger.contextualize(region='global' if step in GLOBAL_STEPS else region_name):
+            try:
+                getattr(self, step)(region_name)
+            except EndpointConnectionError:
+                logger.warning(f"{step}: the service has no reachable endpoint in this region")
+            except Exception as e:
+                logger.error(f"{step}: failed: {e}")
 
     def get_latest_available_version(self, package_name):
         url = f"https://pypi.python.org/pypi/{package_name}/json"
@@ -472,22 +475,15 @@ class AwsDeleteAll:
                 latest_version = data['info']['version']
                 return latest_version
         except Exception as e:
-            logger.warning(f"Error fetching package info: {str(e)}")
+            logger.warning(f"{package_name}: could not look up the latest version: {e}")
             return None
 
     def check_boto3_version(self):
-        latest_available_version = self.get_latest_available_version('boto3')
-        if latest_available_version is None:
-            logger.warning("Could not check for latest version of boto3.")
-        elif str(latest_available_version) != str(boto3.__version__):
-            logger.warning(f"Latest available version of boto3 is: {latest_available_version}")
-            logger.warning("you can upgrade boto3 using this command:")
-            logger.warning("pip install --upgrade boto3")
-
-        logger.success("Current boto3 version: " + boto3.__version__)
-        logger.success("Please remember to check correct boto3 version documentation !!!")
-        logger.success("Boto3 Docs " + boto3.__version__ + " documentation")
-        logger.success(f"https://boto3.amazonaws.com/v1/documentation/api/{boto3.__version__}/index.html")
+        latest = self.get_latest_available_version('boto3')
+        if latest and latest != boto3.__version__:
+            logger.warning(f"boto3: version {latest} is available, to upgrade: pip install --upgrade boto3")
+        logger.info(f"boto3: using version {boto3.__version__}, documentation: "
+                    f"https://boto3.amazonaws.com/v1/documentation/api/{boto3.__version__}/index.html")
 
     def run(self, assume_yes=False):
         """Delete everything in scope. Returns True when there were no errors."""
@@ -517,19 +513,20 @@ class AwsDeleteAll:
         if self.errors:
             logger.warning(f"Finished with {len(self.errors)} error(s):")
             for error in self.errors:
-                logger.warning(f"  - {error}")
+                logger.warning(f"- {error}")
             logger.warning("Running the tool again often clears resources that were still in use.")
             return False
         logger.success("Finished without errors.")
         return True
 
     def delete_resources(self, region_name):
-        logger.info(f"{region_name}: looking for services in use")
-        steps = self._find_steps(region_name)
-        if 'delete_cloudformation_stacks' in steps:
-            self.stack_regions.add(region_name)
-        for step in steps:
-            self._run_step(step, region_name)
+        with logger.contextualize(region=region_name):
+            logger.info("Looking for services in use")
+            steps = self._find_steps(region_name)
+            if 'delete_cloudformation_stacks' in steps:
+                self.stack_regions.add(region_name)
+            for step in steps:
+                self._run_step(step, region_name)
 
     def _find_steps(self, region_name):
         """Return the steps that have something to delete in this region, in order."""
@@ -558,15 +555,15 @@ class AwsDeleteAll:
                     continue
                 # Not knowing is no reason to leave something behind. The step
                 # looks again by itself, and reports the error if there still is one.
-                logger.debug(f"{region_name}: {step}: lookup failed: {e}")
+                logger.debug(f"{step}: lookup failed: {e}")
                 unchecked.append(step)
 
         services = sorted(set(found.values()))
-        logger.info(f"{region_name}: services found: {', '.join(services) or 'none'}")
+        logger.info(f"Services found: {', '.join(services) or 'none'}")
         if missing:
-            logger.info(f"{region_name}: services not offered here: {', '.join(sorted(missing))}")
+            logger.info(f"Services not offered here: {', '.join(sorted(missing))}")
         if unchecked:
-            logger.info(f"{region_name}: could not look up, trying anyway: {', '.join(unchecked)}")
+            logger.info(f"Could not look up, trying anyway: {', '.join(unchecked)}")
         wanted = {*found, *unchecked}
         wanted |= {step for step, causes in FOLLOW_UPS.items() if wanted.intersection(causes)}
         return [step for step in REGIONAL_STEPS if step in wanted and step not in self.skip]
@@ -594,25 +591,16 @@ class AwsDeleteAll:
     def delete_config_recorders_and_delivery_channels(self, region_name):
         client = self._client('config', region_name)
 
-        # List all configuration recorders
-        recorders = client.describe_configuration_recorders()
-        if len(recorders['ConfigurationRecorders']) > 0:
-            logger.warning(f"Config Recorders Found: count({len(recorders['ConfigurationRecorders'])})")
-            for recorder in recorders['ConfigurationRecorders']:
-                # Stop the configuration recorder
-                client.stop_configuration_recorder(ConfigurationRecorderName=recorder['name'])
-                # Delete the configuration recorder
-                client.delete_configuration_recorder(ConfigurationRecorderName=recorder['name'])
+        def delete_recorder(name):
+            client.stop_configuration_recorder(ConfigurationRecorderName=name)
+            client.delete_configuration_recorder(ConfigurationRecorderName=name)
 
-        # List all delivery channels
-        channels = client.describe_delivery_channels()
-        if len(channels['DeliveryChannels']) > 0:
-            logger.warning(f"Delivery Channels Found: count({len(channels['DeliveryChannels'])})")
-            for channel in channels['DeliveryChannels']:
-                # Delete the delivery channel
-                client.delete_delivery_channel(DeliveryChannelName=channel['name'])
-
-            logger.success("All Config configuration recorders and delivery channels have been deleted.")
+        self._delete_each(region_name, 'Config recorder',
+                          [r['name'] for r in client.describe_configuration_recorders()['ConfigurationRecorders']],
+                          delete_recorder)
+        self._delete_each(region_name, 'Config delivery channel',
+                          [c['name'] for c in client.describe_delivery_channels()['DeliveryChannels']],
+                          lambda name: client.delete_delivery_channel(DeliveryChannelName=name))
 
     def delete_glue_jobs_workflows_crawlers(self, region_name):
         client = self._client('glue', region_name)
@@ -650,7 +638,7 @@ class AwsDeleteAll:
             datasets = self._list(client, 'list_data_sets', 'DataSetSummaries', AwsAccountId=account)
         except ClientError as e:
             # Accounts without a QuickSight subscription, and regions without QuickSight, end up here.
-            logger.info(f"{region_name}: QuickSight skipped: {e}")
+            logger.info(f"QuickSight: skipped: {e}")
             return
         self._delete_each(region_name, 'QuickSight dashboard', [d['DashboardId'] for d in dashboards],
                           lambda i: client.delete_dashboard(AwsAccountId=account, DashboardId=i))
@@ -668,7 +656,7 @@ class AwsDeleteAll:
             region_name, 'Elastic Beanstalk application', applications,
             lambda name: client.delete_application(ApplicationName=name, TerminateEnvByForce=True))
         if accepted:
-            self._poll(f"Elastic Beanstalk environments in {region_name}", lambda: not [
+            self._poll("Elastic Beanstalk environments", lambda: not [
                 e for e in self._list(client, 'describe_environments', 'Environments', IncludeDeleted=False)
                 if e['ApplicationName'] in accepted and e['Status'] != 'Terminated'], timeout=1200, delay=20)
 
@@ -750,7 +738,7 @@ class AwsDeleteAll:
                               [s for s in stacks if s['StackStatus'] != 'DELETE_IN_PROGRESS'],
                               delete, name=lambda stack: stack['StackName'])
             if self.dry_run or not self._poll(
-                    f"CloudFormation stacks in {region_name}",
+                    "CloudFormation stacks",
                     lambda: not any(s['StackStatus'] == 'DELETE_IN_PROGRESS' for s in root_stacks()),
                     timeout=1800, delay=15):
                 return
@@ -759,7 +747,7 @@ class AwsDeleteAll:
                 for stack in remaining:
                     # The first pass is expected to leave some stacks for the final one.
                     log = logger.error if self.final_pass else logger.warning
-                    log(f"{region_name}: CloudFormation stack {stack['StackName']} is still "
+                    log(f"CloudFormation stack {stack['StackName']}: still "
                         f"{stack['StackStatus']}: {stack.get('StackStatusReason', '')}")
                 return
             stacks = remaining
@@ -779,74 +767,24 @@ class AwsDeleteAll:
         # CloudFront's control-plane API is global and only accepts 'us-east-1'.
         client = self._client('cloudfront', 'us-east-1')  # NOSONAR python:S6262
 
-        # List all distributions (paginated)
-        distribution_ids = []
-        try:
-            paginator = client.get_paginator('list_distributions')
-            for page in paginator.paginate():
-                items = page.get('DistributionList', {}).get('Items') or []
-                for d in items:
-                    distribution_ids.append(d['Id'])
-        except ClientError as e:
-            logger.error(f"Failed to list CloudFront distributions: {e}")
-            return
+        def delete(distribution_id):
+            response = client.get_distribution_config(Id=distribution_id)
+            config = response['DistributionConfig']
+            if config.get('Enabled'):
+                # Only a disabled distribution can be deleted.
+                config['Enabled'] = False
+                client.update_distribution(Id=distribution_id, IfMatch=response['ETag'], DistributionConfig=config)
+                logger.info(f"CloudFront distribution {distribution_id}: disabled, waiting for deployment")
+                if not self.dry_run:
+                    client.get_waiter('distribution_deployed').wait(
+                        Id=distribution_id, WaiterConfig={'Delay': 30, 'MaxAttempts': 60})
+            # The ETag changes with every update.
+            etag = client.get_distribution_config(Id=distribution_id)['ETag']
+            client.delete_distribution(Id=distribution_id, IfMatch=etag)
 
-        if not distribution_ids:
-            return
-
-        logger.warning(f"CloudFront Distributions Found: count({len(distribution_ids)})")
-
-        for dist_id in distribution_ids:
-            try:
-                # 1. Get the current distribution config (response wraps it under 'DistributionConfig' and includes 'ETag')
-                response = client.get_distribution_config(Id=dist_id)
-                etag = response['ETag']
-                new_config = response['DistributionConfig']
-
-                if new_config.get('Enabled', False):
-                    # 2. Disable the distribution
-                    new_config['Enabled'] = False
-                    client.update_distribution(
-                        Id=dist_id,
-                        IfMatch=etag,
-                        DistributionConfig=new_config,
-                    )
-                    logger.info(f"Disabled CloudFront distribution {dist_id}, waiting for deployment...")
-
-                    # 3. Wait for the distribution to reach 'Deployed' state before delete
-                    try:
-                        waiter = client.get_waiter('distribution_deployed')
-                        waiter.wait(
-                            Id=dist_id,
-                            WaiterConfig={'Delay': 30, 'MaxAttempts': 60},
-                        )
-                    except WaiterError as we:
-                        logger.error(f"Timed out waiting for CloudFront distribution {dist_id} to deploy: {we}")
-                        continue
-
-                # 4. Re-fetch the latest ETag (it changes after update / on disabled distributions)
-                latest = client.get_distribution_config(Id=dist_id)
-                latest_etag = latest['ETag']
-
-                # 5. Delete the distribution
-                client.delete_distribution(Id=dist_id, IfMatch=latest_etag)
-                logger.success(f"Deleted CloudFront distribution {dist_id}")
-
-            except ClientError as e:
-                code = e.response.get('Error', {}).get('Code', '')
-                if code == 'NoSuchDistribution':
-                    logger.warning(f"CloudFront distribution {dist_id} not found, may already be deleted.")
-                elif code == 'DistributionNotDisabled':
-                    logger.error(f"CloudFront distribution {dist_id} is not yet disabled, will be retried on next run.")
-                elif code in ('Throttling', 'ThrottlingException', 'TooManyRequestsException'):
-                    logger.warning(f"Throttled while deleting CloudFront distribution {dist_id}, sleeping 5s.")
-                    time.sleep(5)
-                else:
-                    logger.error(f"Error deleting CloudFront distribution {dist_id}: {e}")
-            except Exception as e:
-                logger.error(f"Unexpected error deleting CloudFront distribution {dist_id}: {e}")
-
-        logger.success("CloudFront distribution cleanup pass complete.")
+        distributions = [d['Id'] for page in client.get_paginator('list_distributions').paginate()
+                         for d in page.get('DistributionList', {}).get('Items') or []]
+        self._delete_each('global', 'CloudFront distribution', distributions, delete)
 
     def delete_eventbridge_rules(self, region_name):
         events = self._client('events', region_name)
@@ -881,91 +819,49 @@ class AwsDeleteAll:
         config = Config(retries={'max_attempts': 10, 'mode': 'adaptive'})
         client = self._client('apigateway', region_name, config=config)
 
-        try:
-            apis = self._list(client, 'get_rest_apis', 'items')
-        except ClientError as e:
-            logger.error(f"Failed to list REST APIs in {region_name}: {e}")
-            return
+        def name(api):
+            return f"{api.get('name', '<unnamed>')} ({api['id']})"
 
-        if not apis:
-            return
-        logger.warning(f"Api Gateway REST APIs Found: count({len(apis)})")
-        for api in apis:
-            api_id = api['id']
-            api_name = api.get('name', '<unnamed>')
-
+        def delete(api):
             # Manual exponential backoff in addition to adaptive retries to be safe against TooManyRequestsException
-            for attempt in range(self.max_retries):
+            for attempt in range(1, self.max_retries + 1):
                 try:
-                    client.delete_rest_api(restApiId=api_id)
-                    logger.info(f"Successfully deleted API:{region_name}=> {api_name} ({api_id})")
-                    # APIGateway requires ~30s between successive delete_rest_api calls in some accounts
-                    if not self.dry_run:
-                        time.sleep(30)
+                    client.delete_rest_api(restApiId=api['id'])
                     break
-                except client.exceptions.NotFoundException:
-                    logger.warning(f"API {api_name} ({api_id}) not found. It might have been already deleted.")
-                    break
-                except client.exceptions.TooManyRequestsException as e:
-                    backoff = min(60, (2 ** attempt))
-                    logger.warning(
-                        f"Throttled deleting API {api_name} ({api_id}), retry {attempt + 1}/{self.max_retries} in {backoff}s"
-                    )
+                except client.exceptions.TooManyRequestsException:
+                    if attempt == self.max_retries:
+                        raise
+                    backoff = min(60, 2 ** (attempt - 1))
+                    logger.info(f"API Gateway REST API {name(api)}: throttled, retrying in {backoff}s")
                     time.sleep(backoff)
-                except ClientError as e:
-                    logger.error(f"Error deleting API {api_name} ({api_id}): {e}")
-                    break
-                except Exception as e:
-                    logger.error(f"Error deleting API {api_name} ({api_id}): {e}")
-                    break
+            # APIGateway requires ~30s between successive delete_rest_api calls in some accounts
+            if not self.dry_run:
+                time.sleep(30)
+
+        self._delete_each(region_name, 'API Gateway REST API', self._list(client, 'get_rest_apis', 'items'),
+                          delete, name=name)
 
     def delete_all_secrets(self, region_name):
         client = self._client('secretsmanager', region_name)
-        paginator = client.get_paginator('list_secrets')
 
-        for page in paginator.paginate():
-            for secret in page['SecretList']:
-                secret_name = secret['Name']
-                try:
-                    response = client.describe_secret(SecretId=secret_name)
-                    replication_status_list = response.get('ReplicationStatus')
-                    
-                    if replication_status_list is not None:
-                        for replication_status in replication_status_list:
-                            region = replication_status.get('Region')
-                            status = replication_status.get('Status')
-                            
-                            if status == 'InSync':
-                                logger.info(f"Replica found for secret {region_name} => {secret_name} in region {region}. Removing replica before deletion.")
-                                client.remove_regions_from_replication(SecretId=secret_name, RemoveReplicaRegions=[region])
-                                logger.info(f"Replica removed successfully for secret {region_name} => {secret_name} in region {region}.")
-                            else:
-                                logger.warning(f"Failed to delete secret {region_name} => {secret_name} in region {region}. Replicas still exist.")
+        def replicas(secret):
+            return client.describe_secret(SecretId=secret).get('ReplicationStatus') or []
 
-                        # After removing replicas, describe the secret again to get updated replication status
-                        response = client.describe_secret(SecretId=secret_name)
-                        replication_status_list = response.get('ReplicationStatus')
-                        if replication_status_list is not None:
-                            all_replicas_removed = all(replication_status.get('Status') != 'InSync' for replication_status in replication_status_list)
-                        else:
-                            all_replicas_removed = True
+        def delete(secret):
+            # A secret cannot be deleted while it has replicas.
+            found = replicas(secret)
+            for replica in found:
+                if replica.get('Status') == 'InSync':
+                    logger.info(f"Secret {secret}: removing its replica in {replica['Region']}")
+                    client.remove_regions_from_replication(SecretId=secret, RemoveReplicaRegions=[replica['Region']])
+                else:
+                    logger.warning(f"Secret {secret}: its replica in {replica.get('Region')} is {replica.get('Status')}")
+            if found and not self.dry_run and any(r.get('Status') == 'InSync' for r in replicas(secret)):
+                raise RuntimeError("it still has replicas")
+            client.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
 
-                        if all_replicas_removed:
-                            logger.info(f"All replicas of secret {region_name} => {secret_name} have been successfully removed. Deleting the secret.")
-                            client.delete_secret(SecretId=secret_name, ForceDeleteWithoutRecovery=True)
-                            logger.success(f"Successfully deleted secret: {region_name} => {secret_name}")
-                        else:
-                            logger.warning(f"Failed to delete secret {region_name} => {secret_name}. Replicas still exist.")
-                    else:
-                        # logger.warning(f"No replication status found for secret {region_name} => {secret_name}.")
-                        # If there are no replicas, try deleting the secret directly
-                        client.delete_secret(SecretId=secret_name, ForceDeleteWithoutRecovery=True)
-                        logger.success(f"Successfully deleted secret: {region_name} => {secret_name}")
-                        
-                except client.exceptions.ResourceNotFoundException:
-                    logger.warning(f"Secret {secret_name} not found. It might have been already deleted.")
-                except Exception as e:
-                    logger.error(f"Error deleting secret {region_name} => {secret_name}: {e}")
+        self._delete_each(region_name, 'Secret',
+                          [s['Name'] for s in self._list(client, 'list_secrets', 'SecretList')], delete)
 
     def delete_amis(self, region_name):
         ec2 = self._client('ec2', region_name)
@@ -982,13 +878,13 @@ class AwsDeleteAll:
 
     def delete_key_pairs(self, region_name):
         ec2 = self._client('ec2', region_name)
-        self._delete_each(region_name, 'key pair', [k['KeyName'] for k in ec2.describe_key_pairs()['KeyPairs']],
+        self._delete_each(region_name, 'Key pair', [k['KeyName'] for k in ec2.describe_key_pairs()['KeyPairs']],
                           lambda name: ec2.delete_key_pair(KeyName=name))
 
     def delete_launch_templates(self, region_name):
         ec2 = self._client('ec2', region_name)
         templates = self._list(ec2, 'describe_launch_templates', 'LaunchTemplates')
-        self._delete_each(region_name, 'launch template', [t['LaunchTemplateId'] for t in templates],
+        self._delete_each(region_name, 'Launch template', [t['LaunchTemplateId'] for t in templates],
                           lambda i: ec2.delete_launch_template(LaunchTemplateId=i))
 
     def delete_namespaces(self, region_name):
@@ -1010,7 +906,7 @@ class AwsDeleteAll:
                                      lambda i: client.delete_namespace(Id=i))
         if accepted:
             # Deleting a DNS namespace also removes its Route 53 zone, in the background.
-            self._poll(f"Cloud Map namespaces in {region_name}", lambda: not [
+            self._poll("Cloud Map namespaces", lambda: not [
                 n for n in self._list(client, 'list_namespaces', 'Namespaces') if n['Id'] in accepted],
                 timeout=300, delay=5)
 
@@ -1087,7 +983,7 @@ class AwsDeleteAll:
             try:
                 self.wait_for_role_deletion(iam, role_name)
             except WaiterError as e:
-                logger.error(f"Failed to delete role: {role_name}. Error: {str(e)}")
+                logger.error(f"IAM role {role_name}: could not delete: {e}")
 
     def delete_db_cluster_snapshots(self, region_name):
         rds = self._client('rds', region_name)
@@ -1140,7 +1036,7 @@ class AwsDeleteAll:
 
     def delete_ecs_tasks(self, region_name):
         ecs = self._client('ecs', region_name)
-        self._delete_each(region_name, 'active ECS task definition',
+        self._delete_each(region_name, 'Active ECS task definition',
                           self._list(ecs, 'list_task_definitions', 'taskDefinitionArns', status='ACTIVE'),
                           lambda arn: ecs.deregister_task_definition(taskDefinition=arn))
         inactive = self._list(ecs, 'list_task_definitions', 'taskDefinitionArns', status='INACTIVE')
@@ -1148,8 +1044,7 @@ class AwsDeleteAll:
         for start in range(0, len(inactive), 10):
             response = ecs.delete_task_definitions(taskDefinitions=inactive[start:start + 10])
             for failure in response.get('failures', []):
-                logger.error(f"{region_name}: could not delete ECS task definition "
-                             f"{failure.get('arn')}: {failure.get('reason')}")
+                logger.error(f"ECS task definition {failure.get('arn')}: could not delete: {failure.get('reason')}")
 
     def delete_ecs_cluster(self, region_name):
         ecs = self._client('ecs', region_name)
@@ -1208,40 +1103,21 @@ class AwsDeleteAll:
 
     def delete_dynamodb_tables(self, region_name):
         dynamodb = self._client('dynamodb', region_name)
-        for table in self._list(dynamodb, 'list_tables', 'TableNames'):
-            logger.warning(f"Deleting DynamoDB table: {table}")
-            self._delete_dynamodb_table(dynamodb, table)
 
-    def _delete_dynamodb_table(self, dynamodb, table):
-        """Delete a single DynamoDB table, disabling deletion protection if needed."""
-        try:
-            dynamodb.delete_table(TableName=table)
-            logger.success(f"Successfully deleted DynamoDB table: {table}")
-            return
-        except dynamodb.exceptions.ResourceNotFoundException:
-            logger.warning(f"DynamoDB table {table} not found. It might have been already deleted.")
-            return
-        except ClientError as e:
-            err_code = e.response.get('Error', {}).get('Code', '')
-            err_msg = e.response.get('Error', {}).get('Message', '') or str(e)
-            # Newer DynamoDB tables can have deletion protection enabled, which
-            # blocks delete_table with a ValidationException. Disable it first.
-            if err_code != 'ValidationException' or 'protected against deletion' not in err_msg.lower():
-                logger.error(f"Error deleting DynamoDB table {table}: {e}")
+        def delete(table):
+            try:
+                dynamodb.delete_table(TableName=table)
                 return
-
-        # Disable deletion protection and retry once.
-        try:
-            logger.info(f"Disabling deletion protection on DynamoDB table {table}")
+            except ClientError as e:
+                error = e.response.get('Error', {})
+                if error.get('Code') != 'ValidationException' or 'protect' not in error.get('Message', '').lower():
+                    raise
+            logger.info(f"DynamoDB table {table}: turning off deletion protection")
             dynamodb.update_table(TableName=table, DeletionProtectionEnabled=False)
-            dynamodb.get_waiter('table_exists').wait(
-                TableName=table,
-                WaiterConfig={'Delay': 5, 'MaxAttempts': 60},
-            )
+            dynamodb.get_waiter('table_exists').wait(TableName=table, WaiterConfig={'Delay': 5, 'MaxAttempts': 60})
             dynamodb.delete_table(TableName=table)
-            logger.success(f"Successfully deleted DynamoDB table: {table}")
-        except Exception as e:
-            logger.error(f"Error deleting DynamoDB table {table} after disabling protection: {e}")
+
+        self._delete_each(region_name, 'DynamoDB table', self._list(dynamodb, 'list_tables', 'TableNames'), delete)
 
     def delete_dynamodb_backups(self, region_name):
         dynamodb = self._client('dynamodb', region_name)
@@ -1273,7 +1149,7 @@ class AwsDeleteAll:
         accepted = self._delete_each(region_name, 'Firehose stream', list_streams(),
                                      lambda name: firehose.delete_delivery_stream(DeliveryStreamName=name))
         if accepted:
-            self._poll(f"Firehose streams in {region_name}", lambda: not set(accepted) & set(list_streams()))
+            self._poll("Firehose streams", lambda: not set(accepted) & set(list_streams()))
 
     def delete_redshift_subnet_groups(self, region_name):
         redshift = self._client('redshift', region_name)
@@ -1313,14 +1189,14 @@ class AwsDeleteAll:
             client.delete_load_balancer(LoadBalancerArn=arn)
 
         accepted = self._delete_each(
-            region_name, 'load balancer',
+            region_name, 'Load balancer',
             [lb['LoadBalancerArn'] for lb in self._list(client, 'describe_load_balancers', 'LoadBalancers')], delete)
         for arn in accepted:
             self._wait(client, 'load_balancers_deleted', 10, 30, LoadBalancerArns=[arn])
 
     def delete_target_groups(self, region_name):
         client = self._client('elbv2', region_name)
-        self._delete_each(region_name, 'target group',
+        self._delete_each(region_name, 'Target group',
                           [t['TargetGroupArn'] for t in self._list(client, 'describe_target_groups', 'TargetGroups')],
                           lambda arn: client.delete_target_group(TargetGroupArn=arn))
 
@@ -1336,16 +1212,16 @@ class AwsDeleteAll:
         # The main route table goes away with its VPC.
         tables = [t for t in self._list(ec2, 'describe_route_tables', 'RouteTables')
                   if t['VpcId'] not in keep and not any(a.get('Main') for a in t['Associations'])]
-        self._delete_each(region_name, 'route table', tables, delete, name=lambda table: table['RouteTableId'])
+        self._delete_each(region_name, 'Route table', tables, delete, name=lambda table: table['RouteTableId'])
 
     def delete_network_interface(self, region_name):
         ec2 = self._client('ec2', region_name)
         interfaces = self._list(ec2, 'describe_network_interfaces', 'NetworkInterfaces')
         for interface in interfaces:
             if interface['Status'] != 'available':
-                logger.warning(f"{region_name}: network interface {interface['NetworkInterfaceId']} is still in use: "
+                logger.warning(f"Network interface {interface['NetworkInterfaceId']}: still in use: "
                                f"{interface.get('Description') or 'no description'}")
-        self._delete_each(region_name, 'network interface',
+        self._delete_each(region_name, 'Network interface',
                           [i['NetworkInterfaceId'] for i in interfaces if i['Status'] == 'available'],
                           lambda i: ec2.delete_network_interface(NetworkInterfaceId=i))
 
@@ -1366,41 +1242,22 @@ class AwsDeleteAll:
             try:
                 revoke(GroupId=rule['GroupId'], SecurityGroupRuleIds=[rule['SecurityGroupRuleId']])
             except ClientError as e:
-                logger.error(f"{region_name}: could not remove rule {rule['SecurityGroupRuleId']}: {e}")
+                logger.error(f"Security group rule {rule['SecurityGroupRuleId']}: could not remove: {e}")
 
-        self._delete_each(region_name, 'security group', to_delete,
+        self._delete_each(region_name, 'Security group', to_delete,
                           lambda group_id: ec2.delete_security_group(GroupId=group_id))
 
     def delete_cognito_user_pools(self, region_name: str):
         client = self._client('cognito-idp', region_name)
 
-        # Initialize pagination for listing user pools
-        paginator = client.get_paginator('list_user_pools')
-        page_iterator = paginator.paginate(MaxResults=60)
-        try:
-            for page in page_iterator:
-                user_pools = page.get('UserPools', [])
-                
+        def delete(pool_id):
+            user_pool = client.describe_user_pool(UserPoolId=pool_id)['UserPool']
+            if user_pool.get('DeletionProtection', 'ACTIVE') == 'ACTIVE':
+                self._disable_user_pool_deletion_protection(client, user_pool)
+            client.delete_user_pool(UserPoolId=pool_id)
 
-                for pool in user_pools:
-                    res = client.describe_user_pool(UserPoolId=pool['Id'])
-                    user_pool = res['UserPool']
-                    deletion_protection = user_pool.get('DeletionProtection', 'ACTIVE')
-                    if deletion_protection == 'ACTIVE':
-                        try:
-                            self._disable_user_pool_deletion_protection(client, user_pool)
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to disable deletion protection for user pool {user_pool['Id']}: {e}"
-                            )
-                            continue
-                    try:
-                        client.delete_user_pool(UserPoolId=user_pool['Id'])
-                        logger.success(f"User pool ({user_pool['Id']}) deleted successfully.")
-                    except Exception as e:
-                        logger.error(f"Failed to delete user pool {user_pool['Id']}: {e}")
-        except Exception as e:
-            logger.error(f"Failed to update user pool: {e}")
+        self._delete_each(region_name, 'Cognito user pool',
+                          [p['Id'] for p in self._list(client, 'list_user_pools', 'UserPools', MaxResults=60)], delete)
 
     @staticmethod
     def _disable_user_pool_deletion_protection(client, user_pool):
@@ -1441,8 +1298,8 @@ class AwsDeleteAll:
             if code != 'InvalidParameterException':
                 raise
             logger.warning(
-                f"User pool {user_pool['Id']}: update with preserved fields failed ({e}); "
-                f"retrying with minimal payload."
+                f"Cognito user pool {user_pool['Id']}: could not turn off deletion protection, "
+                f"retrying with fewer settings: {e}"
             )
 
         # Final fallback: only flip the protection flag. If even this fails,
@@ -1459,30 +1316,10 @@ class AwsDeleteAll:
                           lambda i: client.delete_identity_pool(IdentityPoolId=i))
 
     def delete_sns_topics(self, region_name: str):
-        sns_client = self._client('sns', region_name)
-
-        def get_all_topics():
-            """Retrieve all SNS topics in the specified region, handling pagination."""
-            next_token = None
-            while True:
-                if next_token:
-                    response = sns_client.list_topics(NextToken=next_token)
-                else:
-                    response = sns_client.list_topics()
-                yield from response.get('Topics', [])
-                next_token = response.get('NextToken')
-                if not next_token:
-                    break
-
-        for topic in get_all_topics():
-            topic_arn = topic['TopicArn']
-            try:
-                sns_client.delete_topic(TopicArn=topic_arn)
-                logger.info(f"Successfully deleted SNS Topic: {topic_arn} in region {region_name}")
-            except sns_client.exceptions.NotFoundException:
-                logger.warning(f"SNS Topic {topic_arn} not found in region {region_name}")
-            except Exception as e:
-                logger.error(f"Failed to delete SNS Topic {topic_arn} in region {region_name}: {e}")
+        client = self._client('sns', region_name)
+        self._delete_each(region_name, 'SNS topic',
+                          [t['TopicArn'] for t in self._list(client, 'list_topics', 'Topics')],
+                          lambda arn: client.delete_topic(TopicArn=arn))
 
     def delete_vpc(self, region_name):
         ec2 = self._client('ec2', region_name)
@@ -1496,7 +1333,7 @@ class AwsDeleteAll:
                 except ClientError as e:
                     if e.response['Error']['Code'] != 'DependencyViolation' or attempt == self.max_retries:
                         raise
-                    logger.info(f"{region_name}: VPC {vpc_id} is still in use, retrying in {self.retry_delay}s")
+                    logger.info(f"VPC {vpc_id}: still in use, retrying in {self.retry_delay}s")
                     time.sleep(self.retry_delay)
 
         self._delete_each(region_name, 'VPC',
@@ -1506,7 +1343,7 @@ class AwsDeleteAll:
     def delete_subnets(self, region_name):
         ec2 = self._client('ec2', region_name)
         keep = self._default_vpc_ids(region_name)
-        self._delete_each(region_name, 'subnet',
+        self._delete_each(region_name, 'Subnet',
                           [s['SubnetId'] for s in self._list(ec2, 'describe_subnets', 'Subnets')
                            if s['VpcId'] not in keep],
                           lambda i: ec2.delete_subnet(SubnetId=i))
@@ -1524,7 +1361,7 @@ class AwsDeleteAll:
                      if e.get('State', '').lower() not in ('deleting', 'deleted')]
         accepted = self._delete_each(region_name, 'VPC endpoint', endpoints, delete)
         if accepted:
-            self._poll(f"VPC endpoints in {region_name}", lambda: not [
+            self._poll("VPC endpoints", lambda: not [
                 e for e in self._list(ec2, 'describe_vpc_endpoints', 'VpcEndpoints')
                 if e['VpcEndpointId'] in accepted and e.get('State', '').lower() != 'deleted'], timeout=300)
 
@@ -1543,7 +1380,7 @@ class AwsDeleteAll:
                           delete, name=lambda i: i['DBInstanceIdentifier'])
         # Deletions run in parallel, so wait only after all of them were requested.
         failed_or_gone = {i['DBInstanceIdentifier'] for i in instances}
-        self._poll(f"RDS instances in {region_name}", lambda: not [
+        self._poll("RDS instances", lambda: not [
             i for i in self._list(rds, 'describe_db_instances', 'DBInstances')
             if i['DBInstanceIdentifier'] in failed_or_gone and i['DBInstanceStatus'] == 'deleting'],
             timeout=2400, delay=20)
@@ -1588,7 +1425,7 @@ class AwsDeleteAll:
                     rds.modify_db_cluster(DBClusterIdentifier=identifier, DeletionProtection=False,
                                           ApplyImmediately=True)
             except ClientError as e:
-                logger.error(f"{region_name}: could not prepare RDS cluster {identifier}: {e}")
+                logger.error(f"RDS cluster {identifier}: could not prepare for deletion: {e}")
 
         # The instances of a Multi-AZ (non-Aurora) cluster are deleted by the cluster itself.
         multi_az = {c['DBClusterIdentifier'] for c in clusters if c.get('Engine') in ('mysql', 'postgres')}
@@ -1598,7 +1435,7 @@ class AwsDeleteAll:
             region_name, 'RDS cluster', [c['DBClusterIdentifier'] for c in clusters],
             lambda i: rds.delete_db_cluster(DBClusterIdentifier=i, SkipFinalSnapshot=True))
         if accepted:
-            self._poll(f"RDS clusters in {region_name}", lambda: not [
+            self._poll("RDS clusters", lambda: not [
                 c for c in self._list(rds, 'describe_db_clusters', 'DBClusters')
                 if c['DBClusterIdentifier'] in accepted], timeout=1800, delay=20)
 
@@ -1628,7 +1465,7 @@ class AwsDeleteAll:
 
         gateways = [g for g in self._list(ec2, 'describe_internet_gateways', 'InternetGateways')
                     if not any(a['VpcId'] in keep for a in g['Attachments'])]
-        self._delete_each(region_name, 'internet gateway', gateways, delete, name=lambda g: g['InternetGatewayId'])
+        self._delete_each(region_name, 'Internet gateway', gateways, delete, name=lambda g: g['InternetGatewayId'])
 
     def delete_instances(self, region_name):
         ec2 = self._client('ec2', region_name)
@@ -1642,7 +1479,7 @@ class AwsDeleteAll:
             except ClientError as e:
                 if e.response['Error']['Code'] != 'OperationNotPermitted':
                     raise
-                logger.info(f"{region_name}: turning off termination protection on {instance_id}")
+                logger.info(f"EC2 instance {instance_id}: turning off termination protection")
                 ec2.modify_instance_attribute(InstanceId=instance_id, DisableApiTermination={'Value': False})
                 ec2.terminate_instances(InstanceIds=[instance_id])
 
@@ -1658,7 +1495,7 @@ class AwsDeleteAll:
                       if w.get('status') != 'DELETING']
         self._delete_each(region_name, 'Redshift Serverless workgroup', workgroups,
                           lambda name: client.delete_workgroup(workgroupName=name))
-        self._poll(f"Redshift Serverless workgroups in {region_name}",
+        self._poll("Redshift Serverless workgroups",
                    lambda: not self._list(client, 'list_workgroups', 'workgroups'), timeout=1200, delay=15)
         namespaces = [n['namespaceName'] for n in self._list(client, 'list_namespaces', 'namespaces')
                       if n.get('status') != 'DELETING']
@@ -1686,7 +1523,7 @@ class AwsDeleteAll:
     def delete_classic_load_balancers(self, region_name):
         client = self._client('elb', region_name)
         balancers = self._list(client, 'describe_load_balancers', 'LoadBalancerDescriptions')
-        self._delete_each(region_name, 'classic load balancer', [lb['LoadBalancerName'] for lb in balancers],
+        self._delete_each(region_name, 'Classic load balancer', [lb['LoadBalancerName'] for lb in balancers],
                           lambda name: client.delete_load_balancer(LoadBalancerName=name))
 
     def delete_nat_gateways(self, region_name):
@@ -1703,7 +1540,7 @@ class AwsDeleteAll:
         """Turn off deletion protection. A stopped instance has to be started for that."""
         identifier = instance['DBInstanceIdentifier']
         if instance['DBInstanceStatus'] == 'stopped':
-            logger.info(f"Starting stopped RDS instance {identifier} to turn off its deletion protection")
+            logger.info(f"RDS instance {identifier}: starting it to turn off deletion protection")
             rds.start_db_instance(DBInstanceIdentifier=identifier)
             self._wait(rds, 'db_instance_available', 30, 60, DBInstanceIdentifier=identifier)
         rds.modify_db_instance(DBInstanceIdentifier=identifier, DeletionProtection=False, ApplyImmediately=True)
@@ -1717,7 +1554,7 @@ class AwsDeleteAll:
              self._list(client, 'describe_auto_scaling_groups', 'AutoScalingGroups')],
             lambda name: client.delete_auto_scaling_group(AutoScalingGroupName=name, ForceDelete=True))
         if accepted:
-            self._poll(f"Auto Scaling groups in {region_name}", lambda: not [
+            self._poll("Auto Scaling groups", lambda: not [
                 g for g in self._list(client, 'describe_auto_scaling_groups', 'AutoScalingGroups')
                 if g['AutoScalingGroupName'] in accepted], timeout=900, delay=15)
 
@@ -1767,7 +1604,7 @@ class AwsDeleteAll:
             [c['ServerlessCacheName'] for c in self._list(client, 'describe_serverless_caches', 'ServerlessCaches')],
             lambda name: client.delete_serverless_cache(ServerlessCacheName=name))
         if accepted:
-            self._poll(f"ElastiCache serverless caches in {region_name}", lambda: not [
+            self._poll("ElastiCache serverless caches", lambda: not [
                 c for c in self._list(client, 'describe_serverless_caches', 'ServerlessCaches')
                 if c['ServerlessCacheName'] in accepted], timeout=1200, delay=20)
 
