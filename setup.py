@@ -18,7 +18,7 @@ def _read_long_description() -> str:
 
 setup(
     name='aws-delete-all',
-    version='0.6.0',
+    version='0.7.0',
     author='Sinan Artun',
     author_email='sinanartun@gmail.com',
     description='A script that concurrently deletes common AWS resources like S3 buckets, RDS instances, and EC2 instances across all AWS regions.',
