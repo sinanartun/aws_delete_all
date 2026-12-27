@@ -13,7 +13,10 @@ import botocore.session
 import urllib.request
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError, WaiterError
+from botocore.credentials import ContainerProvider
+from botocore.exceptions import (
+    BotoCoreError, ClientError, EndpointConnectionError, MetadataRetrievalError, WaiterError)
+from botocore.utils import ContainerMetadataFetcher, parse_timestamp
 
 
 # Operations with these prefixes only read. A dry run blocks all others.
@@ -249,6 +252,53 @@ FOLLOW_UPS = {
 }
 
 
+class SharedContainerFetcher(ContainerMetadataFetcher):
+    """Fetches the credentials of a container, like CloudShell, once for all threads.
+
+    botocore asks for new credentials before every request once they expire within 10 minutes.
+    With a thread per region, the credential endpoint then answers 429 (too many requests).
+    """
+    REUSE_SECONDS = 60  # ask the endpoint at most this often
+    MIN_SECONDS_LEFT = 30  # credentials this close to expiring are no longer used
+    RETRY_DELAYS = (2, 4, 8, 16)
+
+    def __init__(self):
+        super().__init__(sleep=lambda seconds: time.sleep(seconds))
+        self._lock = threading.Lock()
+        self._credentials = None
+        self._error = None
+        self._asked_at = None
+
+    def _usable(self):
+        if self._credentials is None:
+            return False
+        return parse_timestamp(self._credentials['Expiration']).timestamp() - time.time() > self.MIN_SECONDS_LEFT
+
+    def retrieve_full_uri(self, full_url, headers=None):
+        with self._lock:
+            if self._asked_at is not None and time.monotonic() - self._asked_at < self.REUSE_SECONDS:
+                if self._usable():
+                    return self._credentials
+                if self._error:
+                    # The retries just failed. Do not let every waiting thread go through them again.
+                    raise self._error
+            for delay in (*self.RETRY_DELAYS, None):
+                try:
+                    self._credentials = super().retrieve_full_uri(full_url, headers=headers)
+                    self._error = None
+                    break
+                except MetadataRetrievalError as e:
+                    if self._usable():
+                        break
+                    if delay is None:
+                        self._error = e
+                        self._asked_at = time.monotonic()
+                        raise
+                    time.sleep(delay)
+            self._asked_at = time.monotonic()
+            return self._credentials
+
+
 class AwsDeleteAll:
     def __init__(self, profile=None, dry_run=False, regions=None, exclude_regions=(),
                  skip=(), include_global=None, keep_default_vpc=False):
@@ -286,6 +336,7 @@ class AwsDeleteAll:
         self.stack_regions = set()
         self._local = threading.local()
         self._loader = botocore.loaders.create_loader()
+        self._container_fetcher = SharedContainerFetcher()
 
         identity = self._client('sts', self._default_region()).get_caller_identity()
         self.aws_account_id = identity['Account']
@@ -297,7 +348,10 @@ class AwsDeleteAll:
             # The API definitions are large, so all sessions share one cache of them.
             core = botocore.session.get_session()
             core.register_component('data_loader', self._loader)
-            self._local.session = boto3.session.Session(profile_name=self.profile, botocore_session=core)
+            session = boto3.session.Session(profile_name=self.profile, botocore_session=core)
+            core.get_component('credential_provider').insert_before(
+                ContainerProvider.METHOD, ContainerProvider(fetcher=self._container_fetcher))
+            self._local.session = session
         return self._local.session
 
     def _default_region(self):
@@ -349,6 +403,14 @@ class AwsDeleteAll:
     def _is_gone(error):
         code = error.response.get('Error', {}).get('Code', '')
         return 'NotFound' in code or code.startswith('NoSuch')
+
+    @staticmethod
+    def _is_not_subscribed(error):
+        """True when the account has no QuickSight subscription, so there is nothing to delete."""
+        # The same code is also used for accounts whose QuickSight edition lacks an operation.
+        return (isinstance(error, ClientError)
+                and error.response.get('Error', {}).get('Code') == 'UnsupportedUserEditionException'
+                and 'not subscribed' in error.response['Error'].get('Message', ''))
 
     @staticmethod
     def _has_no_endpoint(error):
@@ -552,6 +614,8 @@ class AwsDeleteAll:
             except Exception as e:
                 if self._has_no_endpoint(e):
                     missing.add(lookup.service)
+                    continue
+                if self._is_not_subscribed(e):
                     continue
                 # Not knowing is no reason to leave something behind. The step
                 # looks again by itself, and reports the error if there still is one.
